@@ -1,7 +1,7 @@
 use crate::config::{
     FactorResult, TargetSpec, gcd_val, mod_pos, sha256_hex, verify_proper_divisor,
 };
-use crate::stage2::eds_bgs::flint_ffi::flint_mpz_invert;
+use crate::stage2::eds_bgs::flint_ffi::{ensure_flint_thread_cleanup, flint_mpz_invert};
 use rug::Integer;
 
 /// Parameters for an `E_{16,Mers}` (Z/2Z x Z/8Z torsion) or super-2-adic `E_1` (`--e1`) curve.
@@ -64,6 +64,7 @@ fn inv_mod(val: &Integer, m: &Integer) -> Option<Integer> {
     if v == 0 {
         return None;
     }
+    ensure_flint_thread_cleanup();
     let mut inv = Integer::new();
     let ok = unsafe { flint_mpz_invert(inv.as_raw_mut(), v.as_raw(), m.as_raw()) };
     (ok != 0).then_some(inv)

@@ -12,7 +12,7 @@ use crate::stage1::simd_edwards::{
     simd_batch_fft_desc_and_len, simd_batch_slot_bytes,
 };
 use crate::stage1::{Stage1Options, Stage1Report, trim_heap_if_linux};
-use crate::stage2::{Stage2Options, Stage2Outcome, Stage2Report, run_stage2_e16};
+use crate::stage2::{Stage2Options, Stage2Outcome, Stage2Prebuilt, Stage2Report, run_stage2_e16};
 use crate::system::l3_cache_kb;
 use anyhow::{Context, Result};
 use rug::Integer;
@@ -69,7 +69,117 @@ pub struct RunSummaryJson {
     pub stage1_plan_sec: f64,
     pub interrupted: bool,
     pub found_factor: Option<String>,
+    pub curves_completed: usize,
     pub curves: Vec<CurveJson>,
+}
+
+/// Streaming O(1)-memory outcome accumulator.
+///
+/// When `collect_json` is false (normal CLI runs), completed curve structs (`CurveE16`, `Point`,
+/// `Stage1Report`, `Stage2Report`) are dropped immediately so memory stays constant even across
+/// tens of millions of curves. When `collect_json` is true, each curve is compacted to `CurveJson`
+/// immediately rather than retaining big-integer points.
+struct OutcomeSink<'a> {
+    target_n: &'a Integer,
+    collect_json: bool,
+    curves_completed: AtomicUsize,
+    any_interrupted: AtomicBool,
+    found_factor: Mutex<Option<(usize, String)>>,
+    json_curves: Mutex<Vec<CurveJson>>,
+}
+
+impl<'a> OutcomeSink<'a> {
+    fn new(target_n: &'a Integer, collect_json: bool) -> Self {
+        Self {
+            target_n,
+            collect_json,
+            curves_completed: AtomicUsize::new(0),
+            any_interrupted: AtomicBool::new(false),
+            found_factor: Mutex::new(None),
+            json_curves: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn record_outcome(&self, o: CurveOutcome) {
+        self.curves_completed.fetch_add(1, Ordering::Relaxed);
+        if o.final_result.interrupted {
+            self.any_interrupted.store(true, Ordering::Relaxed);
+        }
+        if o.final_result.found && verify_proper_divisor(&o.final_result.factor, self.target_n) {
+            let mut guard = self.found_factor.lock().unwrap_or_else(|e| e.into_inner());
+            let replace = guard.as_ref().is_none_or(|(prev_idx, _)| o.curve_index < *prev_idx);
+            if replace {
+                *guard = Some((o.curve_index, o.final_result.factor.to_string()));
+            }
+        }
+        if self.collect_json {
+            let s2 = o.stage2.as_ref();
+            let cj = CurveJson {
+                curve_index: o.curve_index,
+                curve_id: o.curve_id,
+                curve_param: o.curve_param,
+                b_checksum: o.b_checksum,
+                found: o.final_result.found,
+                factor: if o.final_result.found {
+                    Some(o.final_result.factor.to_string())
+                } else {
+                    None
+                },
+                stage: o.final_result.stage,
+                detail: o.final_result.detail,
+                stage1_sec: o.stage1.elapsed_sec,
+                stage1_ffts: o.stage1.ffts,
+                stage1_maxerr: o.stage1.maxerr,
+                stage2_sec: s2.map_or(0.0, |r| r.total_sec),
+                stage2_point_gen_sec: s2.map_or(0.0, |r| r.point_gen_sec),
+                stage2_normalize_sec: s2.map_or(0.0, |r| r.normalize_sec),
+                stage2_gcd_sec: s2.map_or(0.0, |r| r.gcd_sec),
+                stage2_ffts: s2.map_or(0, |r| r.ffts),
+                stage2_maxerr: s2.map_or(0.0, |r| r.maxerr),
+                wheel: s2.map_or(0, |r| r.wheel),
+                baby_count: s2.map_or(0, |r| r.baby_count),
+                giant_count: s2.map_or(0, |r| r.giant_count),
+            };
+            self.json_curves
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(cj);
+        }
+    }
+
+    fn record_stage1_step(&self, step_res: Stage1StepResult) {
+        match step_res {
+            Stage1StepResult::SetupDone(co) => self.record_outcome(co),
+            Stage1StepResult::Ready(task, s1_rep) => {
+                let final_res = s1_rep.result.clone();
+                self.record_outcome(CurveOutcome {
+                    curve_index: task.curve_index,
+                    curve_id: task.curve.curve_id,
+                    curve_param: task.curve.curve_param,
+                    b_checksum: task.curve.b_checksum,
+                    stage1: s1_rep,
+                    stage2: None,
+                    final_result: final_res,
+                });
+            }
+        }
+    }
+
+    fn finish(self) -> (usize, Option<String>, bool, Vec<CurveJson>) {
+        let count = self.curves_completed.into_inner();
+        let found = self
+            .found_factor
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+            .map(|(_, f)| f);
+        let any_int = self.any_interrupted.into_inner();
+        let mut curves = self
+            .json_curves
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner());
+        curves.sort_by_key(|c| c.curve_index);
+        (count, found, any_int, curves)
+    }
 }
 
 type Stage1PlanKey = (u64, u64, Vec<(u64, u64)>);
@@ -1595,23 +1705,63 @@ fn execute_stage1_chunk(
     results
 }
 
+struct Stage2PrebuiltCache {
+    cell: std::sync::OnceLock<Result<Option<Stage2Prebuilt>, String>>,
+    init_workers: usize,
+}
+
+impl Stage2PrebuiltCache {
+    fn new(init_workers: usize) -> Self {
+        Self {
+            cell: std::sync::OnceLock::new(),
+            init_workers: init_workers.max(1),
+        }
+    }
+
+    fn get_or_build(
+        &self,
+        target: &TargetSpec,
+        opt: &Stage2Options<'_>,
+    ) -> &Result<Option<Stage2Prebuilt>, String> {
+        self.cell
+            .get_or_init(|| Stage2Prebuilt::new(target, opt, self.init_workers))
+    }
+}
+
 fn execute_stage2_for_curve(
     cfg: &CliConfig,
     ring_mod: &Integer,
     curve: &CurveE16,
     q_s1: &Point,
     opt: &Stage2Options<'_>,
+    prebuilt_cache: &Stage2PrebuiltCache,
     factor_found_ref: &AtomicBool,
 ) -> Stage2Report {
     let cidx = opt.curve_index;
-    let s2_rep = match run_stage2_e16(&cfg.target, ring_mod, curve, q_s1, opt) {
-        Ok(r) => r,
+    let s2_rep = match prebuilt_cache.get_or_build(&cfg.target, opt) {
+        Ok(pre_opt) => {
+            let mut run_opt = opt.clone();
+            run_opt.prebuilt = pre_opt.as_ref();
+            match run_stage2_e16(&cfg.target, ring_mod, curve, q_s1, &run_opt) {
+                Ok(r) => r,
+                Err(msg) => Stage2Report {
+                    outcome: Stage2Outcome::ArithmeticError,
+                    result: FactorResult {
+                        fft_error: true,
+                        stage: "stage2".to_string(),
+                        detail: msg,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            }
+        }
         Err(msg) => Stage2Report {
             outcome: Stage2Outcome::ArithmeticError,
             result: FactorResult {
                 fft_error: true,
                 stage: "stage2".to_string(),
-                detail: msg,
+                detail: msg.clone(),
                 ..Default::default()
             },
             ..Default::default()
@@ -1741,7 +1891,7 @@ pub fn run_ecm_pipeline(cfg: &CliConfig) -> Result<RunSummaryJson> {
         CurveSource::Fresh { count: cfg.curves }
     };
 
-    let mut outcomes: Vec<CurveOutcome> = Vec::new();
+    let sink = OutcomeSink::new(&cfg.target.n, cfg.json);
     let mut s1_plan_sec = 0.0_f64;
     let total_curves = source.len();
 
@@ -1754,6 +1904,8 @@ pub fn run_ecm_pipeline(cfg: &CliConfig) -> Result<RunSummaryJson> {
             0
         };
         let s2_plan_printed = AtomicBool::new(false);
+        let s2_prebuilt_cache =
+            Stage2PrebuiltCache::new((s2_workers * cfg.stage2_threads).max(s1_workers));
         let s2_opt_base = Stage2Options {
             b1: cfg.b1,
             b2_min: cfg.b2_min,
@@ -1770,6 +1922,7 @@ pub fn run_ecm_pipeline(cfg: &CliConfig) -> Result<RunSummaryJson> {
             quiet: cfg.quiet || cfg.json,
             stop_flag: Some(&stop_all),
             plan_printed: Some(&s2_plan_printed),
+            prebuilt: None,
         };
 
         let full_max_span = source.max_remaining_span(0, total_curves, cfg.b1);
@@ -1787,7 +1940,6 @@ pub fn run_ecm_pipeline(cfg: &CliConfig) -> Result<RunSummaryJson> {
                 build_stage1_plans_if_needed(cfg, &plan_keys, s1_workers, &mut s1_plan_sec);
             let plans_ref = &stage1_plans;
             let next_idx = AtomicUsize::new(0);
-            let mut per_worker_out: Vec<Vec<CurveOutcome>> = vec![Vec::new(); s1_workers];
 
             let pipelined_stride = choose_stage1_batch_stride(total_curves, s1_workers);
             if source.max_remaining_span(0, total_curves, cfg.b1) > 0 {
@@ -1795,13 +1947,15 @@ pub fn run_ecm_pipeline(cfg: &CliConfig) -> Result<RunSummaryJson> {
             }
             if !should_stop(Some(&stop_all)) {
                 std::thread::scope(|s| {
-                    for slot in &mut per_worker_out {
+                    for _ in 0..s1_workers {
                         let next_ref = &next_idx;
                         let stop_ref = &stop_all;
                         let found_ref = &factor_found_all;
                         let src_ref = &source;
                         let ring_mod_ref = &ring_mod;
                         let opt_ref = &s2_opt_base;
+                        let prebuilt_ref = &s2_prebuilt_cache;
+                        let sink_ref = &sink;
                         s.spawn(move || {
                             loop {
                                 if should_stop(Some(stop_ref)) {
@@ -1825,7 +1979,7 @@ pub fn run_ecm_pipeline(cfg: &CliConfig) -> Result<RunSummaryJson> {
                                 for (_, step_res) in step_results {
                                     let (task_done, s1_rep) = match step_res {
                                         Stage1StepResult::SetupDone(co) => {
-                                            slot.push(co);
+                                            sink_ref.record_outcome(co);
                                             continue;
                                         }
                                         Stage1StepResult::Ready(t, r) => (t, r),
@@ -1836,11 +1990,11 @@ pub fn run_ecm_pipeline(cfg: &CliConfig) -> Result<RunSummaryJson> {
                                         || should_stop(Some(stop_ref))
                                     {
                                         let final_res = s1_rep.result.clone();
-                                        slot.push(CurveOutcome {
+                                        sink_ref.record_outcome(CurveOutcome {
                                             curve_index: task_done.curve_index,
                                             curve_id: task_done.curve.curve_id,
                                             curve_param: task_done.curve.curve_param,
-                                            b_checksum: task_done.curve.b_checksum.clone(),
+                                            b_checksum: task_done.curve.b_checksum,
                                             stage1: s1_rep,
                                             stage2: None,
                                             final_result: final_res,
@@ -1856,14 +2010,15 @@ pub fn run_ecm_pipeline(cfg: &CliConfig) -> Result<RunSummaryJson> {
                                         &task_done.curve,
                                         &s1_rep.q,
                                         &item_opt,
+                                        prebuilt_ref,
                                         found_ref,
                                     );
                                     let final_res = s2_rep.result.clone();
-                                    slot.push(CurveOutcome {
+                                    sink_ref.record_outcome(CurveOutcome {
                                         curve_index: task_done.curve_index,
                                         curve_id: task_done.curve.curve_id,
                                         curve_param: task_done.curve.curve_param,
-                                        b_checksum: task_done.curve.b_checksum.clone(),
+                                        b_checksum: task_done.curve.b_checksum,
                                         stage1: s1_rep,
                                         stage2: Some(s2_rep),
                                         final_result: final_res,
@@ -1874,17 +2029,15 @@ pub fn run_ecm_pipeline(cfg: &CliConfig) -> Result<RunSummaryJson> {
                     }
                 });
             }
-
-            for list in per_worker_out {
-                outcomes.extend(list);
-            }
         } else {
+            let streaming_save = cfg.save_path.is_some();
             let wave_size = if do_stage2 {
                 (s1_workers * native_simd_lanes()).max(s2_workers)
+            } else if !streaming_save && force_sliced_stage1 {
+                (s1_workers * native_simd_lanes()).max(1)
             } else {
                 total_curves
             };
-            let streaming_save = cfg.save_path.is_some();
             let persistent_plans = if !streaming_save && !force_sliced_stage1 && !cfg.clear_stage1_cache {
                 let plan_keys = source.collect_plan_keys_in(0, total_curves, cfg.b1);
                 build_stage1_plans_if_needed(
@@ -1953,67 +2106,135 @@ pub fn run_ecm_pipeline(cfg: &CliConfig) -> Result<RunSummaryJson> {
                         log_stage1_backend(cfg, wave_s1_workers, wave_stride);
                     }
                     let next_s1 = AtomicUsize::new(0);
-                    let mut per_worker_s1: Vec<Vec<(usize, Stage1StepResult)>> =
-                        (0..wave_s1_workers).map(|_| Vec::new()).collect();
 
-                    std::thread::scope(|s| {
-                        for slot in &mut per_worker_s1 {
-                            let next_ref = &next_s1;
-                            let stop_ref = &stop_all;
-                            let found_ref = &factor_found_all;
-                            let src_ref = &source;
-                            let ring_mod_ref = &ring_mod;
-                            s.spawn(move || {
-                                loop {
-                                    if should_stop(Some(stop_ref)) {
-                                        break;
+                    if !do_stage2 {
+                        // Stage-1-only streaming path: drain each finished curve directly into
+                        // `OutcomeSink` inside the worker loop so memory stays O(workers * lanes)
+                        // even across tens of millions of curves.
+                        let skipped_count = AtomicUsize::new(0);
+                        std::thread::scope(|s| {
+                            for _ in 0..wave_s1_workers {
+                                let next_ref = &next_s1;
+                                let stop_ref = &stop_all;
+                                let found_ref = &factor_found_all;
+                                let src_ref = &source;
+                                let ring_mod_ref = &ring_mod;
+                                let sink_ref = &sink;
+                                let skipped_ref = &skipped_count;
+                                s.spawn(move || {
+                                    loop {
+                                        if should_stop(Some(stop_ref)) {
+                                            break;
+                                        }
+                                        let local_lo =
+                                            next_ref.fetch_add(wave_stride, Ordering::Relaxed);
+                                        if local_lo >= wave_len {
+                                            break;
+                                        }
+                                        let local_hi = (local_lo + wave_stride).min(wave_len);
+                                        let step_results = execute_stage1_chunk(
+                                            cfg,
+                                            ring_mod_ref,
+                                            src_ref,
+                                            wave_lo + local_lo..wave_lo + local_hi,
+                                            plans_ref,
+                                            stop_ref,
+                                            found_ref,
+                                            store_ref,
+                                        );
+                                        if wave_max_rem == 0 {
+                                            skipped_ref
+                                                .fetch_add(step_results.len(), Ordering::Relaxed);
+                                        }
+                                        for (_, step_res) in step_results {
+                                            sink_ref.record_stage1_step(step_res);
+                                        }
                                     }
-                                    let local_lo = next_ref.fetch_add(wave_stride, Ordering::Relaxed);
-                                    if local_lo >= wave_len {
-                                        break;
-                                    }
-                                    let local_hi = (local_lo + wave_stride).min(wave_len);
-                                    let step_results = execute_stage1_chunk(
-                                        cfg,
-                                        ring_mod_ref,
-                                        src_ref,
-                                        wave_lo + local_lo..wave_lo + local_hi,
-                                        plans_ref,
-                                        stop_ref,
-                                        found_ref,
-                                        store_ref,
-                                    );
-                                    slot.extend(step_results);
-                                }
-                            });
+                                });
+                            }
+                        });
+                        let skipped_n = skipped_count.into_inner();
+                        if wave_max_rem == 0 && !cfg.verbose && !cfg.quiet && !cfg.json && skipped_n > 0
+                        {
+                            eprintln!(
+                                "[stage1] skipped {skipped_n} curve(s) (already >= B1={})",
+                                cfg.b1
+                            );
                         }
-                    });
+                        if cfg.clear_stage1_cache && !temp_wave_plans.is_empty() {
+                            temp_wave_plans.clear();
+                            trim_heap_if_linux();
+                        }
+                        Vec::new()
+                    } else {
+                        let mut per_worker_s1: Vec<Vec<(usize, Stage1StepResult)>> =
+                            (0..wave_s1_workers).map(|_| Vec::new()).collect();
 
-                    let mut done: Vec<(usize, Stage1StepResult)> = Vec::new();
-                    for list in per_worker_s1 {
-                        done.extend(list);
-                    }
-                    done.sort_by_key(|item| item.0);
+                        std::thread::scope(|s| {
+                            for slot in &mut per_worker_s1 {
+                                let next_ref = &next_s1;
+                                let stop_ref = &stop_all;
+                                let found_ref = &factor_found_all;
+                                let src_ref = &source;
+                                let ring_mod_ref = &ring_mod;
+                                s.spawn(move || {
+                                    loop {
+                                        if should_stop(Some(stop_ref)) {
+                                            break;
+                                        }
+                                        let local_lo =
+                                            next_ref.fetch_add(wave_stride, Ordering::Relaxed);
+                                        if local_lo >= wave_len {
+                                            break;
+                                        }
+                                        let local_hi = (local_lo + wave_stride).min(wave_len);
+                                        let step_results = execute_stage1_chunk(
+                                            cfg,
+                                            ring_mod_ref,
+                                            src_ref,
+                                            wave_lo + local_lo..wave_lo + local_hi,
+                                            plans_ref,
+                                            stop_ref,
+                                            found_ref,
+                                            store_ref,
+                                        );
+                                        slot.extend(step_results);
+                                    }
+                                });
+                            }
+                        });
 
-                    if wave_max_rem == 0 && !cfg.verbose && !cfg.quiet && !cfg.json && !done.is_empty() {
-                        eprintln!(
-                            "[stage1] skipped {} curve(s) (already >= B1={})",
-                            done.len(),
-                            cfg.b1
-                        );
-                    }
+                        let mut done: Vec<(usize, Stage1StepResult)> = Vec::new();
+                        for list in per_worker_s1 {
+                            done.extend(list);
+                        }
+                        done.sort_by_key(|item| item.0);
 
-                    if cfg.clear_stage1_cache && !temp_wave_plans.is_empty() {
-                        temp_wave_plans.clear();
-                        trim_heap_if_linux();
+                        if wave_max_rem == 0
+                            && !cfg.verbose
+                            && !cfg.quiet
+                            && !cfg.json
+                            && !done.is_empty()
+                        {
+                            eprintln!(
+                                "[stage1] skipped {} curve(s) (already >= B1={})",
+                                done.len(),
+                                cfg.b1
+                            );
+                        }
+
+                        if cfg.clear_stage1_cache && !temp_wave_plans.is_empty() {
+                            temp_wave_plans.clear();
+                            trim_heap_if_linux();
+                        }
+                        done
                     }
-                    done
                 };
 
                 let mut wave_need_s2: Vec<PendingStage2> = Vec::new();
                 for (_, step_res) in wave_s1_done {
                     match step_res {
-                        Stage1StepResult::SetupDone(co) => outcomes.push(co),
+                        Stage1StepResult::SetupDone(co) => sink.record_outcome(co),
                         Stage1StepResult::Ready(task, s1_rep) => {
                             if !do_stage2
                                 || s1_rep.result.found
@@ -2022,11 +2243,11 @@ pub fn run_ecm_pipeline(cfg: &CliConfig) -> Result<RunSummaryJson> {
                                 || should_stop(Some(&stop_all))
                             {
                                 let final_res = s1_rep.result.clone();
-                                outcomes.push(CurveOutcome {
+                                sink.record_outcome(CurveOutcome {
                                     curve_index: task.curve_index,
                                     curve_id: task.curve.curve_id,
                                     curve_param: task.curve.curve_param,
-                                    b_checksum: task.curve.b_checksum.clone(),
+                                    b_checksum: task.curve.b_checksum,
                                     stage1: s1_rep,
                                     stage2: None,
                                     final_result: final_res,
@@ -2045,7 +2266,7 @@ pub fn run_ecm_pipeline(cfg: &CliConfig) -> Result<RunSummaryJson> {
                 if !wave_need_s2.is_empty() && !should_stop(Some(&stop_all)) {
                     let wave_s2_workers = s2_workers.min(wave_need_s2.len()).max(1);
                     if wave_s2_workers == 1 {
-                        for item in &wave_need_s2 {
+                        for item in wave_need_s2 {
                             if should_stop(Some(&stop_all)) {
                                 break;
                             }
@@ -2057,32 +2278,33 @@ pub fn run_ecm_pipeline(cfg: &CliConfig) -> Result<RunSummaryJson> {
                                 &item.task.curve,
                                 &item.s1_rep.q,
                                 &item_opt,
+                                &s2_prebuilt_cache,
                                 &factor_found_all,
                             );
                             let final_res = s2_rep.result.clone();
-                            outcomes.push(CurveOutcome {
+                            sink.record_outcome(CurveOutcome {
                                 curve_index: item.cidx,
                                 curve_id: item.task.curve.curve_id,
                                 curve_param: item.task.curve.curve_param,
-                                b_checksum: item.task.curve.b_checksum.clone(),
-                                stage1: item.s1_rep.clone(),
+                                b_checksum: item.task.curve.b_checksum,
+                                stage1: item.s1_rep,
                                 stage2: Some(s2_rep),
                                 final_result: final_res,
                             });
                         }
                     } else {
                         let next_s2 = AtomicUsize::new(0);
-                        let mut per_worker_s2: Vec<Vec<CurveOutcome>> =
-                            vec![Vec::new(); wave_s2_workers];
 
                         std::thread::scope(|s| {
-                            for out_slot in per_worker_s2.iter_mut() {
+                            for _ in 0..wave_s2_workers {
                                 let next_ref = &next_s2;
                                 let stop_ref = &stop_all;
                                 let found_ref = &factor_found_all;
                                 let queue_ref = &wave_need_s2;
                                 let ring_mod_ref = &ring_mod;
                                 let opt_ref = &s2_opt_base;
+                                let prebuilt_ref = &s2_prebuilt_cache;
+                                let sink_ref = &sink;
                                 s.spawn(move || {
                                     loop {
                                         if should_stop(Some(stop_ref)) {
@@ -2101,10 +2323,11 @@ pub fn run_ecm_pipeline(cfg: &CliConfig) -> Result<RunSummaryJson> {
                                             &item.task.curve,
                                             &item.s1_rep.q,
                                             &item_opt,
+                                            prebuilt_ref,
                                             found_ref,
                                         );
                                         let final_res = s2_rep.result.clone();
-                                        out_slot.push(CurveOutcome {
+                                        sink_ref.record_outcome(CurveOutcome {
                                             curve_index: item.cidx,
                                             curve_id: item.task.curve.curve_id,
                                             curve_param: item.task.curve.curve_param,
@@ -2117,10 +2340,6 @@ pub fn run_ecm_pipeline(cfg: &CliConfig) -> Result<RunSummaryJson> {
                                 });
                             }
                         });
-
-                        for list in per_worker_s2 {
-                            outcomes.extend(list);
-                        }
                     }
                 }
             }
@@ -2137,46 +2356,9 @@ pub fn run_ecm_pipeline(cfg: &CliConfig) -> Result<RunSummaryJson> {
         }
     }
 
-    outcomes.sort_by_key(|o| o.curve_index);
-    let found_factor = outcomes
-        .iter()
-        .find(|o| o.final_result.found && verify_proper_divisor(&o.final_result.factor, &cfg.target.n))
-        .map(|o| o.final_result.factor.to_string());
-    let interrupted = (stop_requested() || outcomes.iter().any(|o| o.final_result.interrupted))
-        && (found_factor.is_none() || cfg.all_curves);
-
-    let curves_json: Vec<CurveJson> = outcomes
-        .iter()
-        .map(|o| {
-            let s2 = o.stage2.as_ref();
-            CurveJson {
-                curve_index: o.curve_index,
-                curve_id: o.curve_id,
-                curve_param: o.curve_param,
-                b_checksum: o.b_checksum.clone(),
-                found: o.final_result.found,
-                factor: if o.final_result.found {
-                    Some(o.final_result.factor.to_string())
-                } else {
-                    None
-                },
-                stage: o.final_result.stage.clone(),
-                detail: o.final_result.detail.clone(),
-                stage1_sec: o.stage1.elapsed_sec,
-                stage1_ffts: o.stage1.ffts,
-                stage1_maxerr: o.stage1.maxerr,
-                stage2_sec: s2.map_or(0.0, |r| r.total_sec),
-                stage2_point_gen_sec: s2.map_or(0.0, |r| r.point_gen_sec),
-                stage2_normalize_sec: s2.map_or(0.0, |r| r.normalize_sec),
-                stage2_gcd_sec: s2.map_or(0.0, |r| r.gcd_sec),
-                stage2_ffts: s2.map_or(0, |r| r.ffts),
-                stage2_maxerr: s2.map_or(0.0, |r| r.maxerr),
-                wheel: s2.map_or(0, |r| r.wheel),
-                baby_count: s2.map_or(0, |r| r.baby_count),
-                giant_count: s2.map_or(0, |r| r.giant_count),
-            }
-        })
-        .collect();
+    let (curves_completed, found_factor, any_interrupted, curves_json) = sink.finish();
+    let interrupted =
+        (stop_requested() || any_interrupted) && (found_factor.is_none() || cfg.all_curves);
 
     let summary = RunSummaryJson {
         p: cfg.target.p,
@@ -2187,6 +2369,7 @@ pub fn run_ecm_pipeline(cfg: &CliConfig) -> Result<RunSummaryJson> {
         stage1_plan_sec: s1_plan_sec,
         interrupted,
         found_factor,
+        curves_completed,
         curves: curves_json,
     };
     Ok(summary)

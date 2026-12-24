@@ -108,6 +108,39 @@ unsafe extern "C" {
     );
     fn flint_get_num_threads() -> std::ffi::c_int;
     fn flint_set_num_threads(num_threads: std::ffi::c_int);
+    fn flint_cleanup();
+}
+
+struct FlintThreadCleanupGuard;
+
+impl Drop for FlintThreadCleanupGuard {
+    fn drop(&mut self) {
+        unsafe {
+            flint_cleanup();
+        }
+    }
+}
+
+thread_local! {
+    static FLINT_THREAD_CLEANUP_REGISTERED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    static FLINT_THREAD_CLEANUP_GUARD: std::cell::OnceCell<FlintThreadCleanupGuard> =
+        const { std::cell::OnceCell::new() };
+}
+
+/// Registers a per-thread `flint_cleanup()` destructor once per OS thread so FLINT frees
+/// thread-local caches (such as `fft_small` scratch tables allocated inside `_flint_mpn_mul_n`
+/// for large Mersenne exponents) whenever worker threads exit.
+#[inline(always)]
+pub fn ensure_flint_thread_cleanup() {
+    FLINT_THREAD_CLEANUP_REGISTERED.with(|flag| {
+        if !flag.get() {
+            flag.set(true);
+            FLINT_THREAD_CLEANUP_GUARD.with(|guard| {
+                let _ = guard.set(FlintThreadCleanupGuard);
+            });
+        }
+    });
 }
 
 /// 64-byte aligned `f64` vector suitable for AVX2 / AVX-512 FLINT `sd_fft` buffers.
@@ -235,6 +268,7 @@ impl FlintPrimeFft {
             ));
         }
 
+        ensure_flint_thread_cleanup();
         let mut ctx = Box::new(RawSdFftCtx([0u8; 512]));
         unsafe {
             sd_fft_ctx_init_prime(ctx.as_mut() as *mut RawSdFftCtx, prime);
@@ -998,6 +1032,7 @@ pub fn flint_mul_integers(a: &rug::Integer, b: &rug::Integer) -> rug::Integer {
     if na.min(nb) < 512 {
         return rug::Integer::from(a * b);
     }
+    ensure_flint_thread_cleanup();
     let neg = (sa < 0) ^ (sb < 0);
     let total = na + nb;
     let mut out = rug::Integer::new();

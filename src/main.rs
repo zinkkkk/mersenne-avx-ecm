@@ -471,13 +471,13 @@ fn main() -> Result<()> {
             eprintln!(
                 "[interrupted] total={:.1}s curves={}",
                 summary.total_sec,
-                summary.curves.len(),
+                summary.curves_completed,
             );
         } else {
             eprintln!(
                 "[done] total={:.1}s curves={} factor={}",
                 summary.total_sec,
-                summary.curves.len(),
+                summary.curves_completed,
                 summary.found_factor.as_deref().unwrap_or("none")
             );
         }

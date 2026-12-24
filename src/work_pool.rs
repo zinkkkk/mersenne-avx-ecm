@@ -1,7 +1,12 @@
-use std::cell::UnsafeCell;
+use std::cell::{RefCell, UnsafeCell};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+
+thread_local! {
+    static THREAD_LOCAL_WORK_POOL: RefCell<Option<WorkPool>> = const { RefCell::new(None) };
+}
 
 /// 64-byte cache-line aligned wrapper preventing false sharing across worker slots.
 #[repr(align(64))]
@@ -80,9 +85,87 @@ impl WorkPool {
         }
     }
 
+    /// Borrows a persistent thread-local `WorkPool` sized for at least `num_workers` threads,
+    /// avoiding repeated OS thread spawns/joins across Tool 1, Tool 3, Step 5, and multiple curves.
+    /// Worker threads park cleanly when idle and are joined automatically when the owning thread exits.
+    /// Falls back cleanly to a temporary pool if re-entered recursively on the same thread.
+    pub fn with_thread_local<R, F>(num_workers: usize, f: F) -> R
+    where
+        F: FnOnce(&WorkPool) -> R,
+    {
+        let req = num_workers.max(1);
+        if req <= 1 {
+            let single = Self::new(1, 0);
+            return f(&single);
+        }
+        THREAD_LOCAL_WORK_POOL.with(|cell| match cell.try_borrow_mut() {
+            Ok(mut guard) => {
+                let needs_new = guard.as_ref().is_none_or(|p| p.num_workers < req);
+                if needs_new {
+                    *guard = Some(Self::new(req, 2000));
+                }
+                let pool = guard.as_ref().expect("WorkPool initialized");
+                f(pool)
+            }
+            Err(_) => {
+                let tmp = Self::new(req, 2000);
+                f(&tmp)
+            }
+        })
+    }
+
     #[inline]
     pub fn num_workers(&self) -> usize {
         self.num_workers
+    }
+
+    /// Splits `slice` into chunks of `chunk_len` elements and runs `f(chunk_idx, chunk)` in parallel
+    /// across up to `max_workers` threads of this pool using zero `unsafe` aliasing.
+    pub fn parallel_chunks_mut<T: Send, F>(
+        &self,
+        slice: &mut [T],
+        chunk_len: usize,
+        max_workers: usize,
+        f: F,
+    ) where
+        F: Fn(usize, &mut [T]) + Sync,
+    {
+        if slice.is_empty() {
+            return;
+        }
+        let chunk_len = chunk_len.max(1);
+        let n_chunks = slice.len().div_ceil(chunk_len);
+        let active = max_workers.clamp(1, self.num_workers).min(n_chunks);
+        if active <= 1 {
+            for (idx, ch) in slice.chunks_mut(chunk_len).enumerate() {
+                f(idx, ch);
+            }
+            return;
+        }
+        let slots: Vec<Mutex<Option<&mut [T]>>> = slice
+            .chunks_mut(chunk_len)
+            .map(|ch| Mutex::new(Some(ch)))
+            .collect();
+        if n_chunks <= active {
+            self.scope_workers(n_chunks, &|tid, _| {
+                if let Some(ch) = slots[tid].lock().unwrap().take() {
+                    f(tid, ch);
+                }
+            });
+        } else {
+            let next_idx = CacheAligned(AtomicUsize::new(0));
+            self.scope_workers(active, &|_, _| {
+                loop {
+                    let idx = next_idx.0.fetch_add(1, Ordering::Relaxed);
+                    if idx >= n_chunks {
+                        break;
+                    }
+                    if let Some(ch) = slots[idx].lock().unwrap().take() {
+                        f(idx, ch);
+                    }
+                }
+            });
+        }
     }
 
     /// Executes `f(worker_id, num_active_workers)` across up to `self.num_workers` threads

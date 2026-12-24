@@ -9,6 +9,7 @@ use crate::stage2::eds_bgs::poly_conv::{
 };
 use crate::stage2::eds_bgs::tool1::DirectRatioParams;
 use crate::stage2::eds_bgs::wheel_eds::EdsWheelPlan;
+use crate::work_pool::WorkPool;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Default)]
@@ -762,15 +763,12 @@ impl<'a> TaInvWindow<'a> {
         let bp_ref = &bucket_prods;
         let step_inc_ref = &step_inc;
 
-        let mut chunk_errs: Vec<Option<FactorResult>> = Vec::with_capacity(q_chunks);
-        std::thread::scope(|scope| {
-            let mut s_lo = 0usize;
-            let mut handles = Vec::with_capacity(q_chunks);
-            for ch in conv.chunks_mut(q_len * w) {
+        let chunk_errs_mutex = std::sync::Mutex::new(Vec::<FactorResult>::new());
+        WorkPool::with_thread_local(q_chunks, |pool| {
+            pool.parallel_chunks_mut(&mut conv, q_len * w, q_chunks, |chunk_idx, ch| {
                 let cnt = ch.len() / w;
-                let my_slo = s_lo;
-                s_lo += cnt;
-                handles.push(scope.spawn(move || -> Option<FactorResult> {
+                let my_slo = chunk_idx * q_len;
+                let res_opt: Option<FactorResult> = (|| -> Option<FactorResult> {
                     let mut prod = vec![0_u64; 2 * w];
                     let mut tmp = vec![0_u64; w];
                     let mut q_ta = vec![0_u64; w];
@@ -880,13 +878,14 @@ impl<'a> TaInvWindow<'a> {
                         }
                     }
                     None
-                }));
-            }
-            for h in handles {
-                chunk_errs.push(h.join().unwrap());
-            }
+                })();
+                if let Some(res) = res_opt {
+                    chunk_errs_mutex.lock().unwrap().push(res);
+                }
+            });
         });
-        if let Some(res) = pick_preferred_factor_err(chunk_errs.into_iter().flatten()) {
+        let chunk_errs = chunk_errs_mutex.into_inner().unwrap();
+        if let Some(res) = pick_preferred_factor_err(chunk_errs) {
             return Err(res);
         }
     }
@@ -1022,34 +1021,30 @@ fn build_universal_r_and_lcal(
     } else {
         let ch_len = n_t.div_ceil(recon_parts);
         let r_ref = &r_tab;
-        std::thread::scope(|scope| {
-            let mut j_base = 1usize;
-            for t_ch in lcal_tab[w..(n_t + 1) * w].chunks_mut(ch_len * w) {
+        WorkPool::with_thread_local(recon_parts, |pool| {
+            pool.parallel_chunks_mut(&mut lcal_tab[w..(n_t + 1) * w], ch_len * w, recon_parts, |c_idx, t_ch| {
                 let cnt = t_ch.len() / w;
-                let my_j = j_base;
-                j_base += cnt;
-                scope.spawn(move || {
-                    let mut l_prod = vec![0_u64; 2 * w];
-                    if my_j == 1 {
-                        t_ch[..w].copy_from_slice(&params.psi_s);
-                    } else {
-                        let mj = my_j as i128;
-                        let p_val = curve.hat_psi_single(spec, mj * (params.step as i128));
-                        let tau_j = mj * (mj - 1) / 2;
-                        let lam_tau = spec.pow_i128_mod(&params.lam, &params.inv_lam, tau_j);
-                        spec.mul_mod_scratch(&p_val, &lam_tau, &mut t_ch[..w], &mut l_prod);
-                    }
-                    for loc in 0..(cnt - 1) {
-                        let (left, right) = t_ch.split_at_mut((loc + 1) * w);
-                        spec.mul_mod_scratch(
-                            &left[loc * w..(loc + 1) * w],
-                            &r_ref[(my_j + loc) * w..(my_j + loc + 1) * w],
-                            &mut right[..w],
-                            &mut l_prod,
-                        );
-                    }
-                });
-            }
+                let my_j = 1 + c_idx * ch_len;
+                let mut l_prod = vec![0_u64; 2 * w];
+                if my_j == 1 {
+                    t_ch[..w].copy_from_slice(&params.psi_s);
+                } else {
+                    let mj = my_j as i128;
+                    let p_val = curve.hat_psi_single(spec, mj * (params.step as i128));
+                    let tau_j = mj * (mj - 1) / 2;
+                    let lam_tau = spec.pow_i128_mod(&params.lam, &params.inv_lam, tau_j);
+                    spec.mul_mod_scratch(&p_val, &lam_tau, &mut t_ch[..w], &mut l_prod);
+                }
+                for loc in 0..(cnt - 1) {
+                    let (left, right) = t_ch.split_at_mut((loc + 1) * w);
+                    spec.mul_mod_scratch(
+                        &left[loc * w..(loc + 1) * w],
+                        &r_ref[(my_j + loc) * w..(my_j + loc + 1) * w],
+                        &mut right[..w],
+                        &mut l_prod,
+                    );
+                }
+            });
         });
     }
 
@@ -1120,25 +1115,26 @@ fn build_universal_r_and_lcal(
         }
         let act_parts = bounds.len();
         let t_ref = &lcal_tab;
-        let mut chunk_prods: Vec<Vec<u64>> = Vec::with_capacity(act_parts);
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(act_parts);
-            for &(lo_j, hi_j) in &bounds {
-                handles.push(scope.spawn(move || {
-                    let mut l_prod = vec![0_u64; 2 * w];
-                    let mut acc = spec.one();
-                    let mut tmp = vec![0_u64; w];
-                    for l in lo_j.max(1)..=hi_j {
-                        spec.mul_mod_scratch(&acc, &t_ref[l * w..(l + 1) * w], &mut tmp, &mut l_prod);
-                        acc.copy_from_slice(&tmp);
-                    }
-                    acc
-                }));
-            }
-            for h in handles {
-                chunk_prods.push(h.join().unwrap());
-            }
+        let bounds_ref = &bounds;
+        let chunk_prods_slots: Vec<std::sync::Mutex<Vec<u64>>> =
+            (0..act_parts).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+        WorkPool::with_thread_local(act_parts, |pool| {
+            pool.scope_workers(act_parts, &|c, _| {
+                let (lo_j, hi_j) = bounds_ref[c];
+                let mut l_prod = vec![0_u64; 2 * w];
+                let mut acc = spec.one();
+                let mut tmp = vec![0_u64; w];
+                for l in lo_j.max(1)..=hi_j {
+                    spec.mul_mod_scratch(&acc, &t_ref[l * w..(l + 1) * w], &mut tmp, &mut l_prod);
+                    acc.copy_from_slice(&tmp);
+                }
+                *chunk_prods_slots[c].lock().unwrap() = acc;
+            });
         });
+        let chunk_prods: Vec<Vec<u64>> = chunk_prods_slots
+            .into_iter()
+            .map(|m| m.into_inner().unwrap())
+            .collect();
 
         let mut prod = vec![0_u64; 2 * w];
         let mut tmp = vec![0_u64; w];
@@ -1178,37 +1174,33 @@ fn build_universal_r_and_lcal(
         }
 
         // Backward overwrite in disjoint mutable chunks covering slots (lo_j + 1)..=(hi_j + 1).
-        std::thread::scope(|scope| {
-            let mut rem = &mut lcal_tab[w..(max_j + 2) * w];
-            for (c, &(lo_j, hi_j)) in bounds.iter().enumerate() {
-                let cnt = hi_j - lo_j + 1;
-                let (ch, tail) = rem.split_at_mut(cnt * w);
-                rem = tail;
-                let mut my_inv = inv_after[c].clone();
-                scope.spawn(move || {
-                    let mut l_prod = vec![0_u64; 2 * w];
-                    let mut l_tmp = vec![0_u64; w];
-                    let mut l_val = vec![0_u64; w];
-                    for loc in (0..cnt).rev() {
+        let inv_after_ref = &inv_after;
+        WorkPool::with_thread_local(act_parts, |pool| {
+            pool.parallel_chunks_mut(&mut lcal_tab[w..(max_j + 2) * w], ch_len * w, act_parts, |c, ch| {
+                let cnt = ch.len() / w;
+                let mut my_inv = inv_after_ref[c].clone();
+                let mut l_prod = vec![0_u64; 2 * w];
+                let mut l_tmp = vec![0_u64; w];
+                let mut l_val = vec![0_u64; w];
+                for loc in (0..cnt).rev() {
+                    spec.mul_mod_scratch(
+                        &ch[loc * w..(loc + 1) * w],
+                        &my_inv,
+                        &mut l_val,
+                        &mut l_prod,
+                    );
+                    if loc > 0 {
                         spec.mul_mod_scratch(
-                            &ch[loc * w..(loc + 1) * w],
                             &my_inv,
-                            &mut l_val,
+                            &ch[(loc - 1) * w..loc * w],
+                            &mut l_tmp,
                             &mut l_prod,
                         );
-                        if loc > 0 {
-                            spec.mul_mod_scratch(
-                                &my_inv,
-                                &ch[(loc - 1) * w..loc * w],
-                                &mut l_tmp,
-                                &mut l_prod,
-                            );
-                            my_inv.copy_from_slice(&l_tmp);
-                        }
-                        ch[loc * w..(loc + 1) * w].copy_from_slice(&l_val);
+                        my_inv.copy_from_slice(&l_tmp);
                     }
-                });
-            }
+                    ch[loc * w..(loc + 1) * w].copy_from_slice(&l_val);
+                }
+            });
         });
     }
     let dt_l = t0_l.elapsed().as_secs_f64();
@@ -1391,34 +1383,30 @@ fn apply_even_lift_gauge_inplace(
     } else {
         let k_chunk = total_k.div_ceil(k_par);
         let c_ref = &c_stage;
-        std::thread::scope(|scope| {
-            let mut k_base = 0usize;
-            for ch in theta_tilde[..total_k * w].chunks_mut(k_chunk * w) {
+        WorkPool::with_thread_local(k_par, |pool| {
+            pool.parallel_chunks_mut(&mut theta_tilde[..total_k * w], k_chunk * w, k_par, |c_idx, ch| {
                 let cnt = ch.len() / w;
-                let my_k = k_base;
-                k_base += cnt;
-                scope.spawn(move || {
-                    let mut prod = vec![0_u64; 2 * w];
-                    let mut tmp = vec![0_u64; w];
-                    let mk = my_k as i128;
-                    let tri = mk * (mk + 1) / 2;
-                    let lam_tri = spec.pow_i128_mod(&params.inv_lam, &params.lam, tri);
-                    let mut g_k = vec![0_u64; w];
-                    spec.mul_mod_scratch(c_ref, &lam_tri, &mut g_k, &mut prod);
-                    let mut step_k = spec.pow_u64_mod(&params.inv_lam, (my_k + 1) as u64);
-                    for local_k in 0..cnt {
-                        let slot = &mut ch[local_k * w..(local_k + 1) * w];
-                        spec.mul_mod_scratch(slot, &g_k, &mut tmp, &mut prod);
-                        slot.copy_from_slice(&tmp);
-                        if local_k + 1 < cnt {
-                            spec.mul_mod_scratch(&g_k, &step_k, &mut tmp, &mut prod);
-                            g_k.copy_from_slice(&tmp);
-                            spec.mul_mod_scratch(&step_k, &params.inv_lam, &mut tmp, &mut prod);
-                            step_k.copy_from_slice(&tmp);
-                        }
+                let my_k = c_idx * k_chunk;
+                let mut prod = vec![0_u64; 2 * w];
+                let mut tmp = vec![0_u64; w];
+                let mk = my_k as i128;
+                let tri = mk * (mk + 1) / 2;
+                let lam_tri = spec.pow_i128_mod(&params.inv_lam, &params.lam, tri);
+                let mut g_k = vec![0_u64; w];
+                spec.mul_mod_scratch(c_ref, &lam_tri, &mut g_k, &mut prod);
+                let mut step_k = spec.pow_u64_mod(&params.inv_lam, (my_k + 1) as u64);
+                for local_k in 0..cnt {
+                    let slot = &mut ch[local_k * w..(local_k + 1) * w];
+                    spec.mul_mod_scratch(slot, &g_k, &mut tmp, &mut prod);
+                    slot.copy_from_slice(&tmp);
+                    if local_k + 1 < cnt {
+                        spec.mul_mod_scratch(&g_k, &step_k, &mut tmp, &mut prod);
+                        g_k.copy_from_slice(&tmp);
+                        spec.mul_mod_scratch(&step_k, &params.inv_lam, &mut tmp, &mut prod);
+                        step_k.copy_from_slice(&tmp);
                     }
-                });
-            }
+                }
+            });
         });
     }
 }
@@ -1936,29 +1924,25 @@ fn run_tool3_p2_with_progress(
             } else {
                 let k_chunk = total_k.div_ceil(k_par);
                 let lo_ref = &*lo_half;
-                std::thread::scope(|scope| {
-                    let mut k_base = 0usize;
-                    for hi_ch in hi_half.chunks_mut(k_chunk * w) {
+                WorkPool::with_thread_local(k_par, |pool| {
+                    pool.parallel_chunks_mut(hi_half, k_chunk * w, k_par, |c_idx, hi_ch| {
                         let cnt = hi_ch.len() / w;
-                        let my_k = k_base;
-                        k_base += cnt;
-                        scope.spawn(move || {
-                            let mut prod_l = vec![0_u64; 2 * w];
-                            let mut l_t1 = vec![0_u64; w];
-                            for local_k in 0..cnt {
-                                let k = my_k + local_k;
-                                let idx_plus = m_new - k;
-                                let slot = &mut hi_ch[local_k * w..(local_k + 1) * w];
-                                spec.mul_mod_scratch(
-                                    slot,
-                                    &lo_ref[idx_plus * w..(idx_plus + 1) * w],
-                                    &mut l_t1,
-                                    &mut prod_l,
-                                );
-                                slot.copy_from_slice(&l_t1);
-                            }
-                        });
-                    }
+                        let my_k = c_idx * k_chunk;
+                        let mut prod_l = vec![0_u64; 2 * w];
+                        let mut l_t1 = vec![0_u64; w];
+                        for local_k in 0..cnt {
+                            let k = my_k + local_k;
+                            let idx_plus = m_new - k;
+                            let slot = &mut hi_ch[local_k * w..(local_k + 1) * w];
+                            spec.mul_mod_scratch(
+                                slot,
+                                &lo_ref[idx_plus * w..(idx_plus + 1) * w],
+                                &mut l_t1,
+                                &mut prod_l,
+                            );
+                            slot.copy_from_slice(&l_t1);
+                        }
+                    });
                 });
             }
             apply_even_lift_gauge_inplace(
@@ -2040,36 +2024,32 @@ fn run_tool3_p2_with_progress(
                 } else {
                     let k_chunk = total_k.div_ceil(k_par);
                     let s_ref = &shifted;
-                    std::thread::scope(|scope| {
-                        let mut k_base = 0usize;
-                        for t_ch in theta_new.chunks_mut(k_chunk * w) {
+                    WorkPool::with_thread_local(k_par, |pool| {
+                        pool.parallel_chunks_mut(&mut theta_new, k_chunk * w, k_par, |c_idx, t_ch| {
                             let cnt = t_ch.len() / w;
-                            let my_k = k_base;
-                            k_base += cnt;
-                            scope.spawn(move || {
-                                let mut prod_l = vec![0_u64; 2 * w];
-                                let mut lt1 = vec![0_u64; w];
-                                let mut lt2 = vec![0_u64; w];
-                                for local_k in 0..cnt {
-                                    let k = my_k + local_k;
-                                    let idx_minus = m_new + 1 + k;
-                                    let idx_plus = m_new - k;
-                                    spec.mul_mod_scratch(
-                                        &s_ref[idx_minus * w..(idx_minus + 1) * w],
-                                        &s_ref[idx_plus * w..(idx_plus + 1) * w],
-                                        &mut lt1,
-                                        &mut prod_l,
-                                    );
-                                    let slot = &mut t_ch[local_k * w..(local_k + 1) * w];
-                                    if t == 1 {
-                                        slot.copy_from_slice(&lt1);
-                                    } else {
-                                        spec.mul_mod_scratch(slot, &lt1, &mut lt2, &mut prod_l);
-                                        slot.copy_from_slice(&lt2);
-                                    }
+                            let my_k = c_idx * k_chunk;
+                            let mut prod_l = vec![0_u64; 2 * w];
+                            let mut lt1 = vec![0_u64; w];
+                            let mut lt2 = vec![0_u64; w];
+                            for local_k in 0..cnt {
+                                let k = my_k + local_k;
+                                let idx_minus = m_new + 1 + k;
+                                let idx_plus = m_new - k;
+                                spec.mul_mod_scratch(
+                                    &s_ref[idx_minus * w..(idx_minus + 1) * w],
+                                    &s_ref[idx_plus * w..(idx_plus + 1) * w],
+                                    &mut lt1,
+                                    &mut prod_l,
+                                );
+                                let slot = &mut t_ch[local_k * w..(local_k + 1) * w];
+                                if t == 1 {
+                                    slot.copy_from_slice(&lt1);
+                                } else {
+                                    spec.mul_mod_scratch(slot, &lt1, &mut lt2, &mut prod_l);
+                                    slot.copy_from_slice(&lt2);
                                 }
-                            });
-                        }
+                            }
+                        });
                     });
                 }
                 work_done += 2 * m_new + 2;

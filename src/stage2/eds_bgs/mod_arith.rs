@@ -4,7 +4,7 @@
 use crate::config::{FactorResult, Point, TargetSpec, gcd_val, mod_pos, verify_proper_divisor};
 use crate::curve_e16::CurveE16;
 use crate::stage2::eds_bgs::flint_ffi::{
-    _flint_mpn_mul_n, _flint_mpn_sqr, flint_mpz_gcd, flint_mpz_invert,
+    _flint_mpn_mul_n, _flint_mpn_sqr, ensure_flint_thread_cleanup, flint_mpz_gcd, flint_mpz_invert,
 };
 use rug::Integer;
 use rug::integer::Order;
@@ -257,6 +257,7 @@ impl MpSpec {
         }
 
         if w >= 6 {
+            ensure_flint_thread_cleanup();
             unsafe {
                 if std::ptr::eq(a.as_ptr(), b.as_ptr()) {
                     _flint_mpn_sqr(prod.as_mut_ptr(), a.as_ptr(), w as isize);
@@ -343,6 +344,7 @@ impl MpSpec {
             debug_assert_eq!(a.len(), w);
             debug_assert_eq!(out.len(), w);
             debug_assert!(prod.len() >= 2 * w);
+            ensure_flint_thread_cleanup();
             unsafe {
                 _flint_mpn_sqr(prod.as_mut_ptr(), a.as_ptr(), w as isize);
             }

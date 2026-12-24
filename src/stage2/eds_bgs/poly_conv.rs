@@ -1412,7 +1412,6 @@ struct CachedScratch {
     p1_bufs: Vec<AlignedF64Buf>,
     p1_halos: Vec<Vec<f64>>,
     crt_workers: Vec<CrtWorkerScratch>,
-    pool: Option<WorkPool>,
 }
 
 pub struct FlintMiddleProduct {
@@ -1582,75 +1581,73 @@ impl FlintMiddleProduct {
             let shared_ref = &shared;
             let flw_ref = &filter_limb_wts;
             let fsw_ref = &filter_split25_wts;
-            std::thread::scope(|scope| {
-                for _ in 0..n_threads {
-                    scope.spawn(|| {
-                        let mut local: Vec<(usize, AlignedF64Buf)> = Vec::new();
-                        let mut alloc_ns = 0u64;
-                        let mut red_ns = 0u64;
-                        let mut zc_ns = 0u64;
-                        let mut ar_ns = 0u64;
-                        let mut fallback_elems = 0u64;
-                        let mut z_bytes = 0u64;
-                        let mut filt_elems = 0u64;
-                        let mut fft_ns = 0u64;
-                        loop {
-                            let j = next_j.fetch_add(1, Ordering::Relaxed);
-                            if j >= k_crt {
-                                break;
-                            }
-                            let ta = prof_en.then(Instant::now);
-                            let mut buf = AlignedF64Buf::zeroed(l_len);
-                            alloc_ns += elapsed_ns(ta);
-                            let (z_ns, a_ns, zb) = fill_reduced_f64_buf(
-                                &mut buf,
-                                u_hat,
-                                n_u,
-                                n_u,
-                                w,
-                                &flw_ref[j],
-                                &fsw_ref[j],
-                                shared_ref.primes[j],
-                                shared_ref.r_neg_50[j],
-                                shared_ref.r2_mod_q[j],
-                                true,
-                                filter_rev,
-                                prof_en,
-                            );
-                            if prof_en {
-                                zc_ns += z_ns;
-                                ar_ns += a_ns;
-                                red_ns += z_ns + a_ns;
-                                z_bytes += zb;
-                                filt_elems += n_u as u64;
-                                if !uses_fast_50bit_fold(w, shared_ref.r_neg_50[j]) {
-                                    fallback_elems += n_u as u64;
-                                }
-                            }
-                            let tf = prof_en.then(Instant::now);
-                            shared_ref.ffts[j].fft_forward_at(conv_depth, &mut buf, n_u, filter_otrunc);
-                            shared_ref.ffts[j].reduce_spectrum_half_at(conv_depth, &mut buf, filter_otrunc);
-                            fft_ns += elapsed_ns(tf);
-                            local.push((j, buf));
+            WorkPool::with_thread_local(n_threads, |pool| {
+                pool.scope_workers(n_threads, &|_, _| {
+                    let mut local: Vec<(usize, AlignedF64Buf)> = Vec::new();
+                    let mut alloc_ns = 0u64;
+                    let mut red_ns = 0u64;
+                    let mut zc_ns = 0u64;
+                    let mut ar_ns = 0u64;
+                    let mut fallback_elems = 0u64;
+                    let mut z_bytes = 0u64;
+                    let mut filt_elems = 0u64;
+                    let mut fft_ns = 0u64;
+                    loop {
+                        let j = next_j.fetch_add(1, Ordering::Relaxed);
+                        if j >= k_crt {
+                            break;
                         }
+                        let ta = prof_en.then(Instant::now);
+                        let mut buf = AlignedF64Buf::zeroed(l_len);
+                        alloc_ns += elapsed_ns(ta);
+                        let (z_ns, a_ns, zb) = fill_reduced_f64_buf(
+                            &mut buf,
+                            u_hat,
+                            n_u,
+                            n_u,
+                            w,
+                            &flw_ref[j],
+                            &fsw_ref[j],
+                            shared_ref.primes[j],
+                            shared_ref.r_neg_50[j],
+                            shared_ref.r2_mod_q[j],
+                            true,
+                            filter_rev,
+                            prof_en,
+                        );
                         if prof_en {
-                            prof_ref.worker_alloc_cpu_ns.fetch_add(alloc_ns, Ordering::Relaxed);
-                            prof_ref.reduce_pack_cpu_ns.fetch_add(red_ns, Ordering::Relaxed);
-                            prof_ref.reduce_zero_copy_cpu_ns.fetch_add(zc_ns, Ordering::Relaxed);
-                            prof_ref.reduce_arith_cpu_ns.fetch_add(ar_ns, Ordering::Relaxed);
-                            prof_ref.filter_reductions.fetch_add(filt_elems, Ordering::Relaxed);
-                            prof_ref.zeroed_bytes.fetch_add(z_bytes, Ordering::Relaxed);
-                            if fallback_elems > 0 {
-                                prof_ref.fallback_prime_reductions.fetch_add(fallback_elems, Ordering::Relaxed);
+                            zc_ns += z_ns;
+                            ar_ns += a_ns;
+                            red_ns += z_ns + a_ns;
+                            z_bytes += zb;
+                            filt_elems += n_u as u64;
+                            if !uses_fast_50bit_fold(w, shared_ref.r_neg_50[j]) {
+                                fallback_elems += n_u as u64;
                             }
-                            prof_ref.filter_fft_cpu_ns.fetch_add(fft_ns, Ordering::Relaxed);
                         }
-                        let mut guard = slots_mutex.lock().unwrap();
-                        for (j, buf) in local {
-                            guard[j] = Some(buf);
+                        let tf = prof_en.then(Instant::now);
+                        shared_ref.ffts[j].fft_forward_at(conv_depth, &mut buf, n_u, filter_otrunc);
+                        shared_ref.ffts[j].reduce_spectrum_half_at(conv_depth, &mut buf, filter_otrunc);
+                        fft_ns += elapsed_ns(tf);
+                        local.push((j, buf));
+                    }
+                    if prof_en {
+                        prof_ref.worker_alloc_cpu_ns.fetch_add(alloc_ns, Ordering::Relaxed);
+                        prof_ref.reduce_pack_cpu_ns.fetch_add(red_ns, Ordering::Relaxed);
+                        prof_ref.reduce_zero_copy_cpu_ns.fetch_add(zc_ns, Ordering::Relaxed);
+                        prof_ref.reduce_arith_cpu_ns.fetch_add(ar_ns, Ordering::Relaxed);
+                        prof_ref.filter_reductions.fetch_add(filt_elems, Ordering::Relaxed);
+                        prof_ref.zeroed_bytes.fetch_add(z_bytes, Ordering::Relaxed);
+                        if fallback_elems > 0 {
+                            prof_ref.fallback_prime_reductions.fetch_add(fallback_elems, Ordering::Relaxed);
                         }
-                    });
-                }
+                        prof_ref.filter_fft_cpu_ns.fetch_add(fft_ns, Ordering::Relaxed);
+                    }
+                    let mut guard = slots_mutex.lock().unwrap();
+                    for (j, buf) in local {
+                        guard[j] = Some(buf);
+                    }
+                });
             });
         }
         if prof_en {
@@ -1740,9 +1737,6 @@ impl FlintMiddleProduct {
         }
         for cw in &mut scratch.crt_workers[..out_threads] {
             cw.ensure(w, TILE * k_crt);
-        }
-        if self.workers > 1 && scratch.pool.is_none() {
-            scratch.pool = Some(WorkPool::new(self.workers, 2000));
         }
         let alloc_ns = elapsed_ns(t_alloc);
         self.prof.calls.fetch_add(1, Ordering::Relaxed);
@@ -1930,6 +1924,7 @@ impl FlintMiddleProduct {
             }
         };
 
+        let total_acc = WorkPool::with_thread_local(self.workers, |pool| {
         if n_threads <= 1 {
             let buf = &mut scratch.p1_bufs[0];
             let halo_buf = &mut scratch.p1_halos[0];
@@ -1938,7 +1933,7 @@ impl FlintMiddleProduct {
                 run_pass1_row(j, dst_row, buf, halo_buf);
             }
         } else {
-            let pool = scratch.pool.as_ref().expect("WorkPool initialized");
+            
             let u_mat_ptr = SyncMutPtr(scratch.u_mat.as_mut_ptr());
             let bufs_ptr = SyncMutPtr(scratch.p1_bufs.as_mut_ptr());
             let halos_ptr = SyncMutPtr(scratch.p1_halos.as_mut_ptr());
@@ -2084,7 +2079,7 @@ impl FlintMiddleProduct {
             scratch.crt_workers[0].p_acc[..w].to_vec()
         } else {
             let out_chunk = total_out.div_ceil(out_threads);
-            let pool = scratch.pool.as_ref().expect("WorkPool initialized");
+            
             let cw_ptr = SyncMutPtr(scratch.crt_workers.as_mut_ptr());
             let y_ptr_opt = y_out.as_deref_mut().map(|y| SyncMutPtr(y.as_mut_ptr()));
             pool.scope_workers(out_threads, &|tid, _| {
@@ -2121,6 +2116,8 @@ impl FlintMiddleProduct {
         if prof_en {
             self.prof.pass2_wall_ns.fetch_add(elapsed_ns(t_p2), Ordering::Relaxed);
         }
+        total_acc
+        });
 
         // Return reusable scratch (preserving largest allocation).
         {
@@ -2207,7 +2204,6 @@ struct StreamedScratch {
     acc_limbs: Vec<u64>,
     acc_q_est: Vec<f64>,
     crt_workers: Vec<CrtWorkerScratch>,
-    pool: Option<WorkPool>,
 }
 
 /// Unified prime-wave-major streamed FLINT middle-product engine (D1 + D2 + D3).
@@ -2454,9 +2450,6 @@ impl FlintStreamedMiddleProduct {
         for cw in &mut scratch.crt_workers[..max_out_threads] {
             cw.ensure(w, TILE * wave_w);
         }
-        if self.workers > 1 && scratch.pool.is_none() {
-            scratch.pool = Some(WorkPool::new(self.workers, 2000));
-        }
         if prof_en {
             let last_b = num_blocks - 1;
             let last_out_base = last_b * self.block_out;
@@ -2495,6 +2488,7 @@ impl FlintStreamedMiddleProduct {
 
         // Prime-Wave-Major outer loop: each wave builds/leases high-depth contexts and filter
         // spectra ONCE, then streams all `num_blocks` consecutive blocks through Pass 1 + Pass 2.
+        WorkPool::with_thread_local(self.workers, |pool| {
         for w_idx in 0..num_waves {
             let wave_start = w_idx * wave_w;
             let wave_len = (k_crt - wave_start).min(wave_w);
@@ -2523,7 +2517,7 @@ impl FlintStreamedMiddleProduct {
                 out
             } else {
                 let mut slots: Vec<Option<FlintPrimeFft>> = (0..wave_len).map(|_| None).collect();
-                let pool = scratch.pool.as_ref().expect("WorkPool initialized");
+                
                 let slots_ptr = SyncMutPtr(slots.as_mut_ptr());
                 pool.scope_workers(wave_len, &|tid, _| {
                     let ta_c = prof_en.then(Instant::now);
@@ -2630,7 +2624,7 @@ impl FlintStreamedMiddleProduct {
                     if red_threads <= 1 {
                         run_filter_tile_range(0, n_u);
                     } else {
-                        let pool = scratch.pool.as_ref().expect("WorkPool initialized");
+                        
                         pool.scope_workers(red_threads, &|tid, _| {
                             let start = (tid * chunk).min(n_u);
                             let end = (start + chunk).min(n_u);
@@ -2678,7 +2672,7 @@ impl FlintStreamedMiddleProduct {
                             run_filter_fft(idx);
                         }
                     } else {
-                        let pool = scratch.pool.as_ref().expect("WorkPool initialized");
+                        
                         pool.scope_workers(fft_thr, &|tid, _| {
                             let mut idx = tid;
                             while idx < uncached_cnt {
@@ -2751,7 +2745,7 @@ impl FlintStreamedMiddleProduct {
                             run_filter_prime(idx);
                         }
                     } else {
-                        let pool = scratch.pool.as_ref().expect("WorkPool initialized");
+                        
                         pool.scope_workers(uncached_cnt, &|tid, _| {
                             run_filter_prime(tid);
                         });
@@ -2847,7 +2841,7 @@ impl FlintStreamedMiddleProduct {
                             copy_halo_in(t);
                         }
                     } else {
-                        let pool = scratch.pool.as_ref().expect("WorkPool initialized");
+                        
                         pool.scope_workers(wave_len, &|tid, _| {
                             copy_halo_in(tid);
                         });
@@ -2889,7 +2883,7 @@ impl FlintStreamedMiddleProduct {
                     if red_threads <= 1 {
                         run_seq_tile_range(0, fresh_cnt);
                     } else {
-                        let pool = scratch.pool.as_ref().expect("WorkPool initialized");
+                        
                         pool.scope_workers(red_threads, &|tid, _| {
                             let start = (tid * chunk).min(fresh_cnt);
                             let end = (start + chunk).min(fresh_cnt);
@@ -3076,7 +3070,7 @@ impl FlintStreamedMiddleProduct {
                             run_seq_prime(t);
                         }
                     } else {
-                        let pool = scratch.pool.as_ref().expect("WorkPool initialized");
+                        
                         pool.scope_workers(seq_thr, &|tid, _| {
                             let mut t = tid;
                             while t < wave_len {
@@ -3395,7 +3389,7 @@ impl FlintStreamedMiddleProduct {
                     }
                 } else {
                     let out_chunk = out_cnt.div_ceil(out_threads);
-                    let pool = scratch.pool.as_ref().expect("WorkPool initialized");
+                    
                     let cw_ptr = SyncMutPtr(scratch.crt_workers.as_mut_ptr());
                     let has_acc = !acc_l_active.is_empty();
                     let l_ptr = SyncMutPtr(acc_l_active.as_mut_ptr());
@@ -3457,6 +3451,7 @@ impl FlintStreamedMiddleProduct {
                 }
             }
         }
+        });
 
         {
             let mut guard = self.scratch.lock().unwrap();

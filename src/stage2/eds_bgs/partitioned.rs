@@ -187,7 +187,6 @@ struct PartitionedScratch {
     acc_limbs: Vec<u64>,
     acc_q_est: Vec<f64>,
     crt_workers: Vec<PartCrtScratch>,
-    pool: Option<WorkPool>,
 }
 
 pub struct PartitionedMiddleProduct {
@@ -387,9 +386,6 @@ impl PartitionedMiddleProduct {
         for cw in &mut scratch.crt_workers[..max_out_threads] {
             cw.ensure(w, TILE * wave_w);
         }
-        if self.workers > 1 && scratch.pool.is_none() {
-            scratch.pool = Some(WorkPool::new(self.workers, 2000));
-        }
         if prof_en {
             self.prof
                 .worker_alloc_cpu_ns
@@ -408,6 +404,7 @@ impl PartitionedMiddleProduct {
         let mut g_tmp = vec![0_u64; w];
         let mut g_prod = vec![0_u64; 2 * w];
 
+        WorkPool::with_thread_local(self.workers, |pool| {
         for w_idx in 0..num_waves {
             let wave_start = w_idx * wave_w;
             let wave_len = (k_crt - wave_start).min(wave_w);
@@ -436,7 +433,7 @@ impl PartitionedMiddleProduct {
                 out
             } else {
                 let mut slots: Vec<Option<FlintPrimeFft>> = (0..wave_len).map(|_| None).collect();
-                let pool = scratch.pool.as_ref().expect("WorkPool initialized");
+                
                 let slots_ptr = SyncMutPtr(slots.as_mut_ptr());
                 pool.scope_workers(wave_len, &|tid, _| {
                     let ta_c = prof_en.then(Instant::now);
@@ -514,7 +511,7 @@ impl PartitionedMiddleProduct {
                     if red_threads <= 1 {
                         run_part_red(0, cnt_p);
                     } else {
-                        let pool = scratch.pool.as_ref().expect("WorkPool initialized");
+                        
                         pool.scope_workers(red_threads, &|tid, _| {
                             let start = (tid * chunk).min(cnt_p);
                             let end = (start + chunk).min(cnt_p);
@@ -564,7 +561,7 @@ impl PartitionedMiddleProduct {
                         run_h_ffts(t);
                     }
                 } else {
-                    let pool = scratch.pool.as_ref().expect("WorkPool initialized");
+                    
                     pool.scope_workers(wave_len, &|tid, _| {
                         run_h_ffts(tid);
                     });
@@ -609,7 +606,7 @@ impl PartitionedMiddleProduct {
                     if red_threads <= 1 {
                         run_h0(0, avail0);
                     } else {
-                        let pool = scratch.pool.as_ref().expect("WorkPool initialized");
+                        
                         pool.scope_workers(red_threads, &|tid, _| {
                             let start = (tid * chunk).min(avail0);
                             let end = (start + chunk).min(avail0);
@@ -746,7 +743,7 @@ impl PartitionedMiddleProduct {
                     q,
                     &mut scratch.x_ring,
                     &mut scratch.prev_half,
-                    scratch.pool.as_ref(),
+                    Some(pool),
                 );
             }
             if prof_en {
@@ -766,7 +763,7 @@ impl PartitionedMiddleProduct {
                     b + j_parts - 1,
                     &mut scratch.x_ring,
                     &mut scratch.prev_half,
-                    scratch.pool.as_ref(),
+                    Some(pool),
                 );
 
                 // 2. Pointwise MAC across `j_parts` partitions + inverse FFT per wave prime.
@@ -801,7 +798,7 @@ impl PartitionedMiddleProduct {
                             run_mac_ifft(t);
                         }
                     } else {
-                        let pool = scratch.pool.as_ref().expect("WorkPool initialized");
+                        
                         pool.scope_workers(wave_len, &|tid, _| {
                             run_mac_ifft(tid);
                         });
@@ -1116,7 +1113,7 @@ impl PartitionedMiddleProduct {
                     }
                 } else {
                     let out_chunk = out_cnt.div_ceil(out_threads);
-                    let pool = scratch.pool.as_ref().expect("WorkPool initialized");
+                    
                     let cw_ptr = SyncMutPtr(scratch.crt_workers.as_mut_ptr());
                     let has_acc = !acc_l_active.is_empty();
                     let l_ptr = SyncMutPtr(acc_l_active.as_mut_ptr());
@@ -1178,6 +1175,7 @@ impl PartitionedMiddleProduct {
                 }
             }
         }
+        });
 
         {
             let mut guard = self.scratch.lock().unwrap();

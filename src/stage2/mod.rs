@@ -1,5 +1,7 @@
 pub mod eds_bgs;
 
+pub use eds_bgs::pipeline::Stage2Prebuilt;
+
 use crate::config::{FactorResult, Point, TargetSpec, should_stop};
 use crate::curve_e16::CurveE16;
 use rug::Integer;
@@ -7,7 +9,7 @@ use std::io::{IsTerminal, Write};
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Stage2Options<'a> {
     pub b1: u64,
     pub b2_min: u64,
@@ -24,6 +26,22 @@ pub struct Stage2Options<'a> {
     pub quiet: bool,
     pub stop_flag: Option<&'a AtomicBool>,
     pub plan_printed: Option<&'a AtomicBool>,
+    pub prebuilt: Option<&'a Stage2Prebuilt>,
+}
+
+impl std::fmt::Debug for Stage2Options<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Stage2Options")
+            .field("b1", &self.b1)
+            .field("b2_min", &self.b2_min)
+            .field("b2", &self.b2)
+            .field("forced_wheel", &self.forced_wheel)
+            .field("stage2_threads", &self.stage2_threads)
+            .field("memory_budget_mib", &self.memory_budget_mib)
+            .field("curve_index", &self.curve_index)
+            .field("has_prebuilt", &self.prebuilt.is_some())
+            .finish()
+    }
 }
 
 impl Default for Stage2Options<'_> {
@@ -44,6 +62,7 @@ impl Default for Stage2Options<'_> {
             quiet: false,
             stop_flag: None,
             plan_printed: None,
+            prebuilt: None,
         }
     }
 }
@@ -76,6 +95,9 @@ pub(crate) struct Stage2Progress {
     is_tty: bool,
     curve_index: usize,
     start: Instant,
+    step5_start: Option<Instant>,
+    step5_start_giant_f: f64,
+    step5_conv_seen: bool,
     last_emit: Option<Instant>,
     last_pct: f64,
     w_baby_pts: f64,
@@ -93,6 +115,9 @@ impl Stage2Progress {
             is_tty: std::io::stderr().is_terminal() && opt.concurrent_s2_slots <= 1,
             curve_index: opt.curve_index,
             start: Instant::now(),
+            step5_start: None,
+            step5_start_giant_f: 0.0,
+            step5_conv_seen: false,
             last_emit: None,
             last_pct: -1.0,
             w_baby_pts: weights[0],
@@ -100,6 +125,15 @@ impl Stage2Progress {
             w_giants: weights[2],
             w_desc: weights[3],
             total_w,
+        }
+    }
+
+    /// Marks the start of Step 5 (`giant_f` baseline for resumed or fresh runs) so Step-5 ETA
+    /// measures actual Step-5 block throughput instead of blending Tool 3's rate into Step 5.
+    pub(crate) fn begin_step5(&mut self, initial_giant_f: f64) {
+        if self.step5_start.is_none() {
+            self.step5_start = Some(Instant::now());
+            self.step5_start_giant_f = initial_giant_f.clamp(0.0, 1.0);
         }
     }
 
@@ -147,15 +181,34 @@ impl Stage2Progress {
             }
         };
 
+        if phase == "giant-conv" || phase == "gcd" {
+            self.step5_conv_seen = true;
+        }
         if !should_emit {
             return;
         }
 
-        let eta_str = if frac >= 1e-6 && elapsed >= 0.2 {
-            format_eta_sec(elapsed * (1.0 - frac) / frac)
+        // During Step 5, switch to measured Step-5 throughput once at least one Step-5
+        // convolution block has completed so ETA reflects actual giant-step + FFT speed.
+        let giant_clamped = giant_f.clamp(0.0, 1.0);
+        let eta_val = if let Some(t5) = self.step5_start
+            && self.step5_conv_seen
+        {
+            let s5_elapsed = now.duration_since(t5).as_secs_f64();
+            let s5_done = (giant_clamped - self.step5_start_giant_f).max(0.0);
+            if s5_done >= 1e-4 && s5_elapsed >= 0.3 {
+                Some(s5_elapsed * (1.0 - giant_clamped) / s5_done)
+            } else if frac >= 1e-6 && elapsed >= 0.2 {
+                Some(elapsed * (1.0 - frac) / frac)
+            } else {
+                None
+            }
+        } else if frac >= 1e-6 && elapsed >= 0.2 {
+            Some(elapsed * (1.0 - frac) / frac)
         } else {
-            "?".to_string()
+            None
         };
+        let eta_str = eta_val.map_or_else(|| "?".to_string(), format_eta_sec);
         if self.is_tty {
             eprint!(
                 "\r[curve {}] Stage 2 {:5.1}% ({phase}, elapsed {}, eta {eta_str})\x1b[K",

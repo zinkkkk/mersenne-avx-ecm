@@ -2,6 +2,7 @@
 
 use crate::config::{FactorResult, TargetSpec};
 use crate::stage2::eds_bgs::mod_arith::{EdsCurveState, MpSpec, pick_preferred_factor_err};
+use crate::work_pool::WorkPool;
 
 /// Precomputed invariant gauge constants for Direct-Ratio recurrence at even step `D`.
 #[derive(Debug, Clone)]
@@ -150,33 +151,26 @@ impl DirectRatioParams {
         }
 
         let slice_len = count.div_ceil(n_threads);
-        let mut errs: Vec<FactorResult> = Vec::new();
-        std::thread::scope(|scope| {
-            let mut handles = Vec::new();
-            let mut offset = 0usize;
-            for ch in out[..count * w].chunks_mut(slice_len * w) {
+        let errs_mutex = std::sync::Mutex::new(Vec::<FactorResult>::new());
+        WorkPool::with_thread_local(n_threads, |pool| {
+            pool.parallel_chunks_mut(&mut out[..count * w], slice_len * w, n_threads, |chunk_idx, ch| {
                 let cnt = ch.len() / w;
-                let sub_u = u_start + offset as i128;
-                offset += cnt;
-                handles.push(scope.spawn(move || {
-                    self.stream_progression(
-                        spec,
-                        curve,
-                        target,
-                        a0,
-                        sub_u,
-                        cnt,
-                        CHAINS_PER_WORKER,
-                        ch,
-                    )
-                }));
-            }
-            for h in handles {
-                if let Err(res) = h.join().unwrap() {
-                    errs.push(res);
+                let sub_u = u_start + (chunk_idx * slice_len) as i128;
+                if let Err(res) = self.stream_progression(
+                    spec,
+                    curve,
+                    target,
+                    a0,
+                    sub_u,
+                    cnt,
+                    CHAINS_PER_WORKER,
+                    ch,
+                ) {
+                    errs_mutex.lock().unwrap().push(res);
                 }
-            }
+            });
         });
+        let errs = errs_mutex.into_inner().unwrap();
         if let Some(res) = pick_preferred_factor_err(errs) {
             return Err(res);
         }

@@ -29,6 +29,8 @@ use fearless_simd::{Level, Simd, dispatch, prelude::*};
 use fearless_simd_macros::simd;
 use rug::Integer;
 use std::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
+use std::any::{Any, TypeId};
+use std::cell::RefCell;
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
 use std::sync::LazyLock;
@@ -3081,8 +3083,21 @@ fn build_table_simd<S: Simd, const ODD_M: usize>(
 type BatchExportedTriples = (Vec<Integer>, Vec<Integer>, Vec<Integer>);
 type BatchRunOutput = (ExecResult, Vec<f64>, Option<BatchExportedTriples>);
 
+type SimdScratchKey = (usize, SimdDwtShape, usize, TypeId);
+
+thread_local! {
+    static SIMD_WORKER_SCRATCH: RefCell<Option<(SimdScratchKey, Box<dyn Any>)>> =
+        const { RefCell::new(None) };
+}
+
+struct SimdBatchScratch<S: Simd> {
+    dwt: DwtPlan<S>,
+    table: TableArena<S>,
+    st: ExecState<S>,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn run_batch_with_simd_odd<S: Simd, const ODD_M: usize>(
+fn run_batch_with_simd_odd<S: Simd + 'static, const ODD_M: usize>(
     simd: S,
     shape: SimdDwtShape,
     p: usize,
@@ -3096,108 +3111,129 @@ fn run_batch_with_simd_odd<S: Simd, const ODD_M: usize>(
     stop_flag: Option<&AtomicBool>,
 ) -> BatchRunOutput {
     let lanes = S::f64s::LEN;
-    let dwt = DwtPlan::new(simd, p, shape);
     let npts = 1_usize << (plan_s1.naf.w - 2);
     let half = shape.half;
     let top_idx = plan_s1.naf.top_idx;
+    let key: SimdScratchKey = (p, shape, npts, TypeId::of::<S>());
 
-    let mut table = TableArena::new(simd, npts, half);
-    let mut st = ExecState::new(simd, half);
+    SIMD_WORKER_SCRATCH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let reuse = guard.as_ref().is_some_and(|(k, _)| *k == key);
+        if !reuse {
+            let scratch = SimdBatchScratch {
+                dwt: DwtPlan::new(simd, p, shape),
+                table: TableArena::new(simd, npts, half),
+                st: ExecState::new(simd, half),
+            };
+            *guard = Some((key, Box::new(scratch)));
+        }
+        let scratch = guard
+            .as_mut()
+            .unwrap()
+            .1
+            .downcast_mut::<SimdBatchScratch<S>>()
+            .expect("SIMD worker scratch type matches TypeId key");
+        let dwt = &scratch.dwt;
+        let table = &mut scratch.table;
+        let st = &mut scratch.st;
+        st.max_roundoff = S::f64s::splat(simd, 0.0);
 
-    if let Some(lane_pts) = prebuilt_pts {
-        let mut xs_refs: Vec<&Integer> = Vec::with_capacity(lanes);
-        let mut ys_refs: Vec<&Integer> = Vec::with_capacity(lanes);
-        let mut cs_vals: Vec<Integer> = Vec::with_capacity(lanes);
+        if let Some(lane_pts) = prebuilt_pts {
+            let mut xs_refs: Vec<&Integer> = Vec::with_capacity(lanes);
+            let mut ys_refs: Vec<&Integer> = Vec::with_capacity(lanes);
+            let mut cs_vals: Vec<Integer> = Vec::with_capacity(lanes);
 
-        for j in 0..npts {
+            for j in 0..npts {
+                xs_refs.clear();
+                ys_refs.clear();
+                cs_vals.clear();
+                for l in 0..lanes {
+                    let pt = if lane_active[l] {
+                        &lane_pts[l][j]
+                    } else {
+                        &lane_pts[donor][j]
+                    };
+                    xs_refs.push(&pt.0);
+                    ys_refs.push(&pt.1);
+                    cs_vals.push(mod_pos(
+                        &(Integer::from(&d_lanes[l] * &pt.0) * &pt.1),
+                        ring_mod,
+                    ));
+                }
+                let cs_refs: Vec<&Integer> = cs_vals.iter().collect();
+                dwt.import_into(simd, &xs_refs, ring_mod, st.slot_mut(ExecState::<S>::RX));
+                dwt.import_into(simd, &ys_refs, ring_mod, st.slot_mut(ExecState::<S>::RY));
+                dwt.import_into(simd, &cs_refs, ring_mod, st.slot_mut(ExecState::<S>::RZ));
+                unsafe {
+                    let rx = st.slot_ptr(ExecState::<S>::RX);
+                    let ry = st.slot_ptr(ExecState::<S>::RY);
+                    let rz = st.slot_ptr(ExecState::<S>::RZ);
+                    let tmp = st.slot_mut_ptr(ExecState::<S>::TMP);
+                    let s0 = st.slot_mut_ptr(ExecState::<S>::SPEC0);
+                    let s1 = st.slot_mut_ptr(ExecState::<S>::SPEC1);
+                    let s2 = st.slot_mut_ptr(ExecState::<S>::SPEC2);
+                    prepare_into::<S, ODD_M>(simd, dwt, rx, tmp, s0);
+                    prepare_into::<S, ODD_M>(simd, dwt, ry, tmp, s1);
+                    prepare_into::<S, ODD_M>(simd, dwt, rz, tmp, s2);
+                }
+                table.write_entry(
+                    j,
+                    half,
+                    st.slot(ExecState::<S>::SPEC0),
+                    st.slot(ExecState::<S>::SPEC1),
+                    st.slot(ExecState::<S>::SPEC2),
+                );
+            }
+
             xs_refs.clear();
             ys_refs.clear();
-            cs_vals.clear();
+            let one_int = Integer::from(1);
+            let one_refs = vec![&one_int; lanes];
             for l in 0..lanes {
                 let pt = if lane_active[l] {
-                    &lane_pts[l][j]
+                    &lane_pts[l][top_idx]
                 } else {
-                    &lane_pts[donor][j]
+                    &lane_pts[donor][top_idx]
                 };
                 xs_refs.push(&pt.0);
                 ys_refs.push(&pt.1);
-                cs_vals.push(mod_pos(
-                    &(Integer::from(&d_lanes[l] * &pt.0) * &pt.1),
-                    ring_mod,
-                ));
             }
-            let cs_refs: Vec<&Integer> = cs_vals.iter().collect();
             dwt.import_into(simd, &xs_refs, ring_mod, st.slot_mut(ExecState::<S>::RX));
             dwt.import_into(simd, &ys_refs, ring_mod, st.slot_mut(ExecState::<S>::RY));
-            dwt.import_into(simd, &cs_refs, ring_mod, st.slot_mut(ExecState::<S>::RZ));
-            unsafe {
-                let rx = st.slot_ptr(ExecState::<S>::RX);
-                let ry = st.slot_ptr(ExecState::<S>::RY);
-                let rz = st.slot_ptr(ExecState::<S>::RZ);
-                let tmp = st.slot_mut_ptr(ExecState::<S>::TMP);
-                let s0 = st.slot_mut_ptr(ExecState::<S>::SPEC0);
-                let s1 = st.slot_mut_ptr(ExecState::<S>::SPEC1);
-                let s2 = st.slot_mut_ptr(ExecState::<S>::SPEC2);
-                prepare_into::<S, ODD_M>(simd, &dwt, rx, tmp, s0);
-                prepare_into::<S, ODD_M>(simd, &dwt, ry, tmp, s1);
-                prepare_into::<S, ODD_M>(simd, &dwt, rz, tmp, s2);
-            }
-            table.write_entry(
-                j,
-                half,
-                st.slot(ExecState::<S>::SPEC0),
-                st.slot(ExecState::<S>::SPEC1),
-                st.slot(ExecState::<S>::SPEC2),
-            );
+            dwt.import_into(simd, &one_refs, ring_mod, st.slot_mut(ExecState::<S>::RZ));
+        } else if let Err(exec_err) = build_table_simd::<S, ODD_M>(
+            simd,
+            dwt,
+            st,
+            table,
+            p1_lanes,
+            lane_active,
+            donor,
+            d_lanes,
+            ring_mod,
+            npts,
+            top_idx,
+        ) {
+            let roundoff = st.max_roundoff.as_slice().to_vec();
+            return (exec_err, roundoff, None);
         }
 
-        xs_refs.clear();
-        ys_refs.clear();
-        let one_int = Integer::from(1);
-        let one_refs = vec![&one_int; lanes];
-        for l in 0..lanes {
-            let pt = if lane_active[l] {
-                &lane_pts[l][top_idx]
-            } else {
-                &lane_pts[donor][top_idx]
-            };
-            xs_refs.push(&pt.0);
-            ys_refs.push(&pt.1);
-        }
-        dwt.import_into(simd, &xs_refs, ring_mod, st.slot_mut(ExecState::<S>::RX));
-        dwt.import_into(simd, &ys_refs, ring_mod, st.slot_mut(ExecState::<S>::RY));
-        dwt.import_into(simd, &one_refs, ring_mod, st.slot_mut(ExecState::<S>::RZ));
-    } else if let Err(exec_err) = build_table_simd::<S, ODD_M>(
-        simd,
-        &dwt,
-        &mut st,
-        &mut table,
-        p1_lanes,
-        lane_active,
-        donor,
-        d_lanes,
-        ring_mod,
-        npts,
-        top_idx,
-    ) {
+        let res =
+            execute_wnaf_loop::<S, ODD_M>(simd, dwt, st, table, &plan_s1.naf.ops, stop_flag);
         let roundoff = st.max_roundoff.as_slice().to_vec();
-        return (exec_err, roundoff, None);
-    }
-
-    let res = execute_wnaf_loop::<S, ODD_M>(simd, &dwt, &mut st, &table, &plan_s1.naf.ops, stop_flag);
-    let roundoff = st.max_roundoff.as_slice().to_vec();
-    let exported = matches!(res, ExecResult::Ok { .. }).then(|| {
-        (
-            dwt.export(st.slot(ExecState::<S>::RX), ring_mod),
-            dwt.export(st.slot(ExecState::<S>::RY), ring_mod),
-            dwt.export(st.slot(ExecState::<S>::RZ), ring_mod),
-        )
-    });
-    (res, roundoff, exported)
+        let exported = matches!(res, ExecResult::Ok { .. }).then(|| {
+            (
+                dwt.export(st.slot(ExecState::<S>::RX), ring_mod),
+                dwt.export(st.slot(ExecState::<S>::RY), ring_mod),
+                dwt.export(st.slot(ExecState::<S>::RZ), ring_mod),
+            )
+        });
+        (res, roundoff, exported)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_batch_with_simd<S: Simd>(
+fn run_batch_with_simd<S: Simd + 'static>(
     simd: S,
     shape: SimdDwtShape,
     p: usize,

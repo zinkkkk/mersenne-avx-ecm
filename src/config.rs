@@ -1,4 +1,6 @@
-use crate::stage2::eds_bgs::flint_ffi::{flint_mpz_gcd, flint_mpz_invert};
+use crate::stage2::eds_bgs::flint_ffi::{
+    ensure_flint_thread_cleanup, flint_mpz_gcd, flint_mpz_invert,
+};
 use rug::Integer;
 use rug::integer::Order;
 use sha2::{Digest, Sha256};
@@ -142,6 +144,7 @@ pub fn mod_pos(x: &Integer, m: &Integer) -> Integer {
 
 #[inline]
 pub fn gcd_val(a: &Integer, b: &Integer) -> Integer {
+    ensure_flint_thread_cleanup();
     let mut g = Integer::new();
     unsafe {
         flint_mpz_gcd(g.as_raw_mut(), a.as_raw(), b.as_raw());
@@ -165,6 +168,7 @@ pub fn invert_mod_n(val: &Integer, n_mod: &Integer) -> Result<Integer, Integer> 
     if v_n == 0 {
         return Err(n_mod.clone());
     }
+    ensure_flint_thread_cleanup();
     let mut inv = Integer::new();
     let ok = unsafe { flint_mpz_invert(inv.as_raw_mut(), v_n.as_raw(), n_mod.as_raw()) };
     if ok != 0 {

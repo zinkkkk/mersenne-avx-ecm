@@ -311,6 +311,122 @@ fn check_small_primes_below_window(
     Some(make_gcd_result(&g, &target.n, "small prime pre-window", "stage2-eds"))
 }
 
+/// Curve-independent Stage 2 prebuilt context (Mersenne arithmetic spec, wheel plan,
+/// 50-bit CRT primes/weights, and pre-initialized FLINT `sd_fft` twiddle tables).
+/// Built once per run and shared read-only across all curves and Stage-2 worker threads.
+pub struct Stage2Prebuilt {
+    pub spec: MpSpec,
+    pub overrides: EdsDevOverrides,
+    pub search_lo: u64,
+    pub b2: u64,
+    pub forced_wheel: u64,
+    pub plan: EdsWheelPlan,
+    pub shared_crt: Arc<FlintCrtSharedCtx>,
+    pub build_sec: f64,
+}
+
+impl Stage2Prebuilt {
+    /// Prebuilds the curve-independent EDS-BGS plan and FLINT CRT/FFT context once for reuse
+    /// across all curves and concurrent Stage-2 workers. Returns `Ok(None)` when `B2 <= max(B1, B2_min)`
+    /// or `ECM_EDS_PLAN_ONLY` dry-run mode is active.
+    pub fn new(
+        target: &TargetSpec,
+        opt: &Stage2Options<'_>,
+        init_workers: usize,
+    ) -> Result<Option<Self>, String> {
+        let search_lo = opt.b1.max(opt.b2_min);
+        if opt.b2 <= search_lo {
+            return Ok(None);
+        }
+        let t0 = Instant::now();
+        let spec = MpSpec::new(target.p as usize);
+        validate_eds_target(&spec, target)?;
+        let overrides = EdsDevOverrides::from_env();
+        if overrides.plan_only {
+            return Ok(None);
+        }
+        let forced = (opt.forced_wheel > 0).then_some(opt.forced_wheel);
+        let plan = plan_eds_bgs(
+            spec.p,
+            search_lo,
+            opt.b2,
+            forced,
+            opt.memory_budget_mib as usize,
+            opt.allow_over_budget,
+            opt.force_low_mem,
+            opt.stage2_threads.max(1),
+        )?;
+        let cache_depth = if plan.streamed_u {
+            plan.conv_depth.min(20)
+        } else {
+            plan.conv_depth
+        };
+        let shared_crt = Arc::new(FlintCrtSharedCtx::new_with_cache_depth_workers(
+            &spec,
+            plan.conv_depth,
+            cache_depth,
+            plan.n_u,
+            plan.num_crt_primes,
+            init_workers.max(1),
+        )?);
+        let build_sec = t0.elapsed().as_secs_f64();
+        Ok(Some(Self {
+            spec,
+            overrides,
+            search_lo,
+            b2: opt.b2,
+            forced_wheel: opt.forced_wheel,
+            plan,
+            shared_crt,
+            build_sec,
+        }))
+    }
+}
+
+/// Physics-based relative work estimate `(tool3_work, step5_work, step5_t1_frac)` accounting for
+/// limb count, wheel size `phi(D)`, FFT depth `L * log2(L)`, overlap ratio `L / block_out`,
+/// streamed filter recomputation, and out-of-L3 DRAM scaling.
+fn estimate_stage2_phase_weights(spec: &MpSpec, plan: &EdsWheelPlan, total_u: usize) -> (f64, f64, f64) {
+    let w = spec.limbs.max(1) as f64;
+    let phi_d = plan.phi_d.max(1) as f64;
+    let l_len = plan.l_len.max(256) as f64;
+    let depth = plan.conv_depth.max(8) as f64;
+    let k_crt = plan.num_crt_primes.max(1) as f64;
+    let blk_out = plan.block_out.max(1);
+    let n_blk = total_u.max(1).div_ceil(blk_out) as f64;
+    let sb = plan.superbatch.max(1);
+    let n_grp = (n_blk as usize).div_ceil(sb) as f64;
+
+    let t1_unit = w.powf(1.32) * 0.025;
+    let dram_mult = if plan.conv_depth >= 22 {
+        2.0
+    } else if plan.conv_depth >= 21 {
+        1.55
+    } else {
+        1.0
+    };
+    let part_mult = if plan.partitioned { 1.35 } else { 1.0 };
+    let filt_pass = if plan.streamed_u {
+        (1.0 - (plan.cache_spectra.min(plan.num_crt_primes) as f64) / k_crt) * (n_grp / n_blk)
+    } else {
+        1.0 / n_blk
+    };
+
+    let s5_t1 = (total_u.max(1) as f64) * t1_unit;
+    let s5_conv =
+        n_blk * l_len * k_crt * ((2.0 + filt_pass) * (depth / 16.0) + 1.0) * dram_mult * part_mult * 0.0048;
+    let s5_total = (s5_t1 + s5_conv).max(1e-6);
+
+    let d_t3 = ((2.0 * phi_d).max(256.0)).log2();
+    let t3_dram = if d_t3 >= 21.0 { 1.35 } else { 1.0 };
+    let t3_t1 = phi_d * 7.5 * t1_unit;
+    let t3_conv = (2.0 * phi_d) * k_crt * (3.2 * (d_t3 / 16.0) + 1.4) * t3_dram * 0.0048;
+    let t3_total = (t3_t1 + t3_conv).max(1e-6);
+
+    let t1_frac = (s5_t1 / s5_total).clamp(0.10, 0.85);
+    (t3_total, s5_total, t1_frac)
+}
+
 /// Core runner taking any initialized `EdsCurveState` (used both by ECM pipeline and direct Weierstrass unit tests).
 pub fn run_stage2_eds_bgs_on_state(
     spec: &MpSpec,
@@ -318,11 +434,21 @@ pub fn run_stage2_eds_bgs_on_state(
     curve: &EdsCurveState,
     opt: &Stage2Options<'_>,
 ) -> Result<Stage2Report, String> {
-    validate_eds_target(spec, target)?;
+    if opt.prebuilt.is_none_or(|pre| pre.spec.p != spec.p) {
+        validate_eds_target(spec, target)?;
+    }
     let t_total = Instant::now();
     let workers = opt.stage2_threads.max(1);
-    let ov = EdsDevOverrides::from_env();
     let search_lo = opt.b1.max(opt.b2_min);
+    let prebuilt_match = opt.prebuilt.filter(|pre| {
+        pre.spec.p == spec.p
+            && pre.search_lo == search_lo
+            && pre.b2 == opt.b2
+            && pre.forced_wheel == opt.forced_wheel
+    });
+    let ov = prebuilt_match
+        .map(|pre| pre.overrides.clone())
+        .unwrap_or_else(EdsDevOverrides::from_env);
     if opt.b2 <= search_lo {
         return Ok(Stage2Report {
             result: FactorResult {
@@ -380,16 +506,20 @@ pub fn run_stage2_eds_bgs_on_state(
         None
     };
     let mut effective_search_lo = search_lo;
-    let mut plan = plan_eds_bgs(
-        spec.p,
-        effective_search_lo,
-        opt.b2,
-        forced,
-        opt.memory_budget_mib as usize,
-        opt.allow_over_budget,
-        opt.force_low_mem,
-        workers,
-    )?;
+    let mut plan = if let Some(pre) = prebuilt_match {
+        pre.plan.clone()
+    } else {
+        plan_eds_bgs(
+            spec.p,
+            effective_search_lo,
+            opt.b2,
+            forced,
+            opt.memory_budget_mib as usize,
+            opt.allow_over_budget,
+            opt.force_low_mem,
+            workers,
+        )?
+    };
 
     let mut resume_u_pos = 0usize;
     let mut resumed_last_committed_u: Option<i128> = None;
@@ -453,8 +583,11 @@ pub fn run_stage2_eds_bgs_on_state(
                 .plan_printed
                 .is_none_or(|flag| !flag.swap(true, Ordering::Relaxed));
         if should_print {
+            let build_suffix = prebuilt_match
+                .map(|pre| format!(" (prebuilt in {:.3}s)", pre.build_sec))
+                .unwrap_or_default();
             eprintln!(
-                "[stage2-plan] engine=eds-bgs backend={} D={} phi(D)={} L={} M_blk={} blk_out={} K_crt={} wave={} sb={} cache_sp={} tiled={} halo={} part={} u=[{}..{}] lo={} est_ram={:.1} MiB",
+                "[stage2-plan] engine=eds-bgs backend={} D={} phi(D)={} L={} M_blk={} blk_out={} K_crt={} wave={} sb={} cache_sp={} tiled={} halo={} part={} u=[{}..{}] lo={} est_ram={:.1} MiB{build_suffix}",
                 if plan.streamed_u {
                     "flint-crt-streamed"
                 } else {
@@ -562,8 +695,7 @@ pub fn run_stage2_eds_bgs_on_state(
     };
 
     let total_u = (plan.u_end - plan.u_start + 1).max(1) as usize;
-    let tool3_rel = (plan.phi_d as f64) * 5.5;
-    let step5_rel = (total_u as f64) * 1.1;
+    let (tool3_rel, step5_rel, s5_t1_frac) = estimate_stage2_phase_weights(spec, &plan, total_u);
     let mut progress = Stage2Progress::new_weighted(
         opt,
         [0.02 * tool3_rel, 0.98 * tool3_rel, step5_rel, 0.0],
@@ -590,14 +722,24 @@ pub fn run_stage2_eds_bgs_on_state(
     } else {
         plan.conv_depth
     };
-    let shared_crt = Some(Arc::new(FlintCrtSharedCtx::new_with_cache_depth_workers(
-        spec,
-        plan.conv_depth,
-        cache_depth,
-        plan.n_u,
-        plan.num_crt_primes,
-        workers,
-    )?));
+    let shared_crt = if let Some(pre) = opt.prebuilt
+        && pre.spec.p == spec.p
+        && pre.shared_crt.max_depth >= plan.conv_depth
+        && pre.shared_crt.fft_cache_depth >= cache_depth
+        && pre.shared_crt.primes.len() >= plan.num_crt_primes
+        && pre.plan.n_u >= plan.n_u
+    {
+        Some(Arc::clone(&pre.shared_crt))
+    } else {
+        Some(Arc::new(FlintCrtSharedCtx::new_with_cache_depth_workers(
+            spec,
+            plan.conv_depth,
+            cache_depth,
+            plan.n_u,
+            plan.num_crt_primes,
+            workers,
+        )?))
+    };
     let crt_sec = t_pt.elapsed().as_secs_f64();
     progress.update("tool3", 1.0, 0.0, 0.0, 0.0);
 
@@ -713,6 +855,7 @@ pub fn run_stage2_eds_bgs_on_state(
     let w = spec.limbs;
     let total_u = usize::try_from(plan.u_end - plan.u_start + 1)
         .map_err(|_| "Stage 2 giant span exceeds usize".to_string())?;
+    progress.begin_step5((resume_u_pos as f64) / (total_u.max(1) as f64));
     let sb_out_max = (plan.superbatch.saturating_mul(plan.block_out)).min(total_u.max(1));
     let m_half_i128 = plan.m_half as i128;
     let h_i128 = plan.h as i128;
@@ -829,7 +972,7 @@ pub fn run_stage2_eds_bgs_on_state(
             "giant-pts",
             1.0,
             1.0,
-            ((u_pos as f64) + 0.35 * (block_out as f64)) / (total_u as f64),
+            ((u_pos as f64) + s5_t1_frac * (block_out as f64)) / (total_u as f64),
             0.0,
         );
 
@@ -865,7 +1008,7 @@ pub fn run_stage2_eds_bgs_on_state(
             "giant-conv",
             1.0,
             1.0,
-            ((u_pos as f64) + 0.90 * (block_out as f64)) / (total_u as f64),
+            ((u_pos as f64) + 0.99 * (block_out as f64)) / (total_u as f64),
             0.0,
         );
 
@@ -1090,9 +1233,18 @@ pub fn run_stage2_eds_bgs(
     opt: &Stage2Options<'_>,
 ) -> Result<Stage2Report, String> {
     let _ = mod_pos(&q_in.x, ring_mod);
-    let spec = MpSpec::new(target.p as usize);
-    validate_eds_target(&spec, target)?;
-    let state = match EdsCurveState::from_stage1(&spec, target, curve, q_in) {
+    let owned_spec: Option<MpSpec>;
+    let spec: &MpSpec = if let Some(pre) = opt.prebuilt
+        && pre.spec.p == target.p as usize
+    {
+        &pre.spec
+    } else {
+        let s = MpSpec::new(target.p as usize);
+        validate_eds_target(&s, target)?;
+        owned_spec = Some(s);
+        owned_spec.as_ref().unwrap()
+    };
+    let state = match EdsCurveState::from_stage1(spec, target, curve, q_in) {
         Ok(s) => s,
         Err(res) => {
             let outcome = outcome_from_result(&res, false);
@@ -1106,7 +1258,7 @@ pub fn run_stage2_eds_bgs(
             });
         }
     };
-    run_stage2_eds_bgs_on_state(&spec, target, &state, opt)
+    run_stage2_eds_bgs_on_state(spec, target, &state, opt)
 }
 
 #[cfg(test)]

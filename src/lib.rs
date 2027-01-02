@@ -60,15 +60,13 @@ mod tests {
         assert_eq!(lp, 19);
     }
 
-    #[test]
-    fn m67_e16_factor_and_checkpoint_roundtrip() {
-        let target = TargetSpec::from_mersenne(67, Vec::new());
-        let mut cfg = CliConfig {
-            target: target.clone(),
+    fn m67_test_config() -> CliConfig {
+        CliConfig {
+            target: TargetSpec::from_mersenne(67, Vec::new()),
             curve_model: 16,
             b1: 500,
             b2_min: 0,
-            b2: 0,
+            b2: 500_000,
             stage2_progress_path: None,
             curves: 1,
             seed_x: None,
@@ -93,7 +91,12 @@ mod tests {
             quiet: true,
             verbose: false,
             selftest: false,
-        };
+        }
+    }
+
+    #[test]
+    fn m67_e16_checkpoint_roundtrip() {
+        let mut cfg = m67_test_config();
         let tmp_s1 = std::env::temp_dir().join(format!("mecm_test_{}.s1", std::process::id()));
         cfg.save_path = Some(tmp_s1.to_string_lossy().into_owned());
         let s1 = run_ecm_pipeline(&cfg).expect("stage1 save");
@@ -106,12 +109,14 @@ mod tests {
         save_checkpoints_atomic(&save2, &loaded).expect("resave");
         let _ = std::fs::remove_file(&tmp_s1);
         let _ = std::fs::remove_file(&save2);
+    }
 
+    #[test]
+    fn m67_e16_factor_discovery() {
         // Full known-factor discovery on M67 (SIMD Stage 1 + EDS-BGS Stage 2)
-        cfg.save_path = None;
+        let mut cfg = m67_test_config();
         cfg.stage1_only = false;
         cfg.b1 = 15_000;
-        cfg.b2 = 250_000;
         cfg.curves = 16;
         cfg.workers = 2;
         let res = run_ecm_pipeline(&cfg).expect("m67 ecm");
@@ -120,17 +125,16 @@ mod tests {
             fac == "193707721" || fac == "761838257287",
             "unexpected factor {fac}"
         );
+    }
 
+    #[test]
+    fn m67_e1_stage1_batch() {
         // Verify E_1 (--e1) batch pipeline runs cleanly (E_1 as curve 0, Preset #1 as curve 1, E_gen as curve 2)
-        let mut cfg_e1 = cfg.clone();
-        cfg_e1.curve_model = 1;
-        cfg_e1.b1 = 500;
-        cfg_e1.b2 = 0;
-        cfg_e1.stage1_only = true;
-        cfg_e1.curves = 3;
-        cfg_e1.workers = 1;
-        cfg_e1.all_curves = true;
-        let res_e1 = run_ecm_pipeline(&cfg_e1).expect("m67 e1 batch");
+        let mut cfg = m67_test_config();
+        cfg.curve_model = 1;
+        cfg.curves = 3;
+        cfg.all_curves = true;
+        let res_e1 = run_ecm_pipeline(&cfg).expect("m67 e1 batch");
         assert_eq!(res_e1.curve_model, 1);
         assert_eq!(res_e1.curves.len(), 3);
         assert!(
@@ -138,14 +142,18 @@ mod tests {
             "expected all E_1 + E_16 batch curves to execute Stage 1: {:?}",
             res_e1.curves
         );
+    }
 
+    #[test]
+    fn m67_known_factor_stage2_cofactor() {
         // Regression test: `--known` factor divides out cleanly and EDS-BGS completes Stage 2 on cofactor.
-        let mut kcfg = cfg.clone();
-        kcfg.target = TargetSpec::from_mersenne(67, vec![Integer::from(193_707_721_u64)]);
-        kcfg.curves = 2;
-        kcfg.b1 = 15_000;
-        kcfg.b2 = 500_000;
-        let known_res = run_ecm_pipeline(&kcfg).expect("m67 with --known ecm");
+        let mut cfg = m67_test_config();
+        cfg.target = TargetSpec::from_mersenne(67, vec![Integer::from(193_707_721_u64)]);
+        cfg.stage1_only = false;
+        cfg.b1 = 15_000;
+        cfg.curves = 2;
+        cfg.workers = 2;
+        let known_res = run_ecm_pipeline(&cfg).expect("m67 with --known ecm");
         assert!(!known_res.curves.is_empty());
         assert!(
             known_res
